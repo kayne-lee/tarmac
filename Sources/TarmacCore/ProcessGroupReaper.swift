@@ -48,8 +48,16 @@ public enum ProcessGroupReaper {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
 
-        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        let flags = Int16(
+            POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
+        )
         posix_spawnattr_setflags(&attr, flags)
+        // Dispatch threads block SIGTERM and children inherit that, which would force a SIGKILL.
+        var noSignals = sigset_t(), allSignals = sigset_t()
+        sigemptyset(&noSignals)
+        sigfillset(&allSignals)
+        posix_spawnattr_setsigmask(&attr, &noSignals)
+        posix_spawnattr_setsigdefault(&attr, &allSignals)
         posix_spawnattr_setpgroup(&attr, 0)
 
         var fileActions: posix_spawn_file_actions_t?
@@ -133,7 +141,8 @@ public enum ProcessGroupReaper {
         arguments: [String],
         workingDirectory: String,
         environment: [String: String]? = nil,
-        timeoutSeconds: TimeInterval = 600
+        timeoutSeconds: TimeInterval = 600,
+        stopsBackgroundChildren: Bool = false
     ) throws -> ProcessExecutionResult {
         let outputBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("tarmac-cmd-\(UUID().uuidString)").path
@@ -169,6 +178,10 @@ public enum ProcessGroupReaper {
                 )
             }
             usleep(5_000)
+        }
+
+        if stopsBackgroundChildren, isProcessGroupAlive(pgid: pid) {
+            terminateProcessGroup(pgid: pid)
         }
 
         let signal = status & 0x7f

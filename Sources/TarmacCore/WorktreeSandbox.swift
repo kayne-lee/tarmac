@@ -85,11 +85,11 @@ public final class WorktreeSandbox: Sendable {
             )
         }
 
-        var createdBranch = false
-        var createdWorktree = false
+        var branchExists = true
+        let pathExists = FileManager.default.fileExists(atPath: worktreePath)
         do {
             // A settled worktree leaves its branch behind, so reusing the slug continues that branch.
-            let branchExists = try ProcessGroupReaper.runCommand(
+            branchExists = try ProcessGroupReaper.runCommand(
                 executable: gitExecutable,
                 arguments: ["show-ref", "--verify", "--quiet", "refs/heads/\(targetBranch)"],
                 workingDirectory: project.rootPath
@@ -100,8 +100,6 @@ public final class WorktreeSandbox: Sendable {
                     : ["worktree", "add", "-b", targetBranch, worktreePath, baseRef],
                 in: project.rootPath
             )
-            createdBranch = !branchExists
-            createdWorktree = true
 
             let worktreeEnv = Self.environmentForWorktree(portBase: record.portBase, slug: sanitizedSlug)
             let clonedCaches = cloneDependencyCaches(from: project.rootPath, to: worktreePath)
@@ -120,12 +118,13 @@ public final class WorktreeSandbox: Sendable {
                 environmentVariables: worktreeEnv
             )
         } catch {
-            // Undo only what this call created, so a retry starts clean.
+            // Undo only what this call created, so a retry starts clean. git can fail after creating
+            // both, for example when a post-checkout hook exits non-zero.
             try? reapProcessGroups(worktreeId: record.id)
-            if createdWorktree {
+            if !pathExists {
                 _ = try? git(["worktree", "remove", "--force", worktreePath], in: project.rootPath)
             }
-            if createdBranch {
+            if !branchExists {
                 _ = try? git(["branch", "-D", targetBranch], in: project.rootPath)
             }
             try? database.deleteWorktree(id: record.id)
@@ -146,12 +145,15 @@ public final class WorktreeSandbox: Sendable {
         try reapProcessGroups(worktreeId: worktree.id)
 
         if exists {
-            _ = try runScripts(
-                T3ProjectConfig.load(fromRepoRoot: projectRoot)?.settleScripts ?? [],
-                worktree: worktree,
-                projectRoot: projectRoot
-            )
-            try reapProcessGroups(worktreeId: worktree.id)
+            do {
+                // The worktree is about to go, so settle scripts always run to completion.
+                let scripts = try T3ProjectConfig.load(fromRepoRoot: projectRoot)?.settleScripts ?? []
+                _ = try runScripts(
+                    scripts.map { var script = $0; script.async = nil; return script },
+                    worktree: worktree,
+                    projectRoot: projectRoot
+                )
+            } catch where force {}
             if !force { try requireClean(worktree) }
             try git(["worktree", "remove"] + (force ? ["--force"] : []) + [worktree.path], in: projectRoot)
         } else {
@@ -230,15 +232,15 @@ public final class WorktreeSandbox: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let infoDir = URL(fileURLWithPath: gitDir).appendingPathComponent("info")
         let excludeURL = infoDir.appendingPathComponent("exclude")
-        var content = (try? String(contentsOf: excludeURL, encoding: .utf8)) ?? ""
-        let existing = Set(content.split(whereSeparator: \.isNewline).map(String.init))
+        var content = (try? Data(contentsOf: excludeURL)) ?? Data()
+        let existing = Set(String(decoding: content, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init))
         let missing = names.map { "/\($0)" }.filter { !existing.contains($0) }
         guard !missing.isEmpty else { return }
 
-        if !content.isEmpty, !content.hasSuffix("\n") { content += "\n" }
-        content += missing.joined(separator: "\n") + "\n"
+        if let last = content.last, last != 0x0A { content.append(0x0A) }
+        content.append(Data((missing.joined(separator: "\n") + "\n").utf8))
         try FileManager.default.createDirectory(at: infoDir, withIntermediateDirectories: true)
-        try content.write(to: excludeURL, atomically: true, encoding: .utf8)
+        try content.write(to: excludeURL, options: .atomic)
     }
 
     private func scriptEnvironment(worktree: WorktreeRecord, projectRoot: String) -> [String: String] {
@@ -262,7 +264,9 @@ public final class WorktreeSandbox: Sendable {
                 executable: "/bin/zsh",
                 arguments: ["-lc", script.command],
                 workingDirectory: worktree.path,
-                environment: scriptEnvironment(worktree: worktree, projectRoot: projectRoot)
+                environment: scriptEnvironment(worktree: worktree, projectRoot: projectRoot),
+                // Anything meant to keep running must be `async`, so that settling can stop it.
+                stopsBackgroundChildren: true
             )
             guard result.exitCode == 0 else {
                 throw ProcessGroupError.nonZeroExit(
@@ -321,8 +325,8 @@ public final class WorktreeSandbox: Sendable {
         return cloned
     }
 
-    /// Virtual environments hardcode their absolute path in scripts and `.pth` files. Unless those
-    /// are rewritten, `pip install` in the worktree modifies the main checkout's environment.
+    /// Virtual environments hardcode absolute paths in scripts and editable-install files. Unless
+    /// those are rewritten, the worktree installs into and imports from the main checkout.
     private func relocateVirtualEnv(at venvPath: String, from sourceRoot: String, to destinationRoot: String) {
         let fm = FileManager.default
         let venv = URL(fileURLWithPath: venvPath)
@@ -332,9 +336,15 @@ public final class WorktreeSandbox: Sendable {
         let sitePackages = children(venv.appendingPathComponent("lib"))
             .map { $0.appendingPathComponent("site-packages") }
         let files = children(venv.appendingPathComponent("bin"))
-            + sitePackages.flatMap(children).filter { $0.pathExtension == "pth" }
+            + sitePackages.flatMap(children).filter {
+                $0.pathExtension == "pth" || $0.lastPathComponent.hasPrefix("__editable__")
+            }
             + [venv.appendingPathComponent("pyvenv.cfg")]
-        let pattern = NSRegularExpression.escapedPattern(for: sourceRoot) + #"(?=[/"'\s]|$)"#
+        let roots = Set([sourceRoot, URL(fileURLWithPath: sourceRoot).resolvingSymlinksInPath().path])
+            .sorted { $0.count > $1.count }
+            .map(NSRegularExpression.escapedPattern(for:))
+            .joined(separator: "|")
+        let pattern = #"(?<![\w./-])(?:"# + roots + #")(?=[/"'\s]|$)"#
         let template = NSRegularExpression.escapedTemplate(for: destinationRoot)
 
         for file in files {
