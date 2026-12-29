@@ -152,6 +152,17 @@ public final class TarmacDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v5_quota_stretching") { db in
+            try db.alter(table: "sessions") { t in
+                t.add(column: "isReadOnly", .boolean).notNull().defaults(to: false)
+                t.add(column: "coldTokens", .integer).notNull().defaults(to: 0)
+            }
+            try db.alter(table: "messages") { t in
+                t.add(column: "model", .text).notNull().defaults(to: "")
+                t.add(column: "coldWriteTokens", .integer).notNull().defaults(to: 0)
+            }
+        }
+
         return migrator
     }
 

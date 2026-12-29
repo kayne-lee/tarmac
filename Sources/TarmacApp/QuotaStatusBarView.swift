@@ -77,3 +77,61 @@ struct QuotaStatusBarView: View {
         "\(Int((fraction * 100).rounded()))%"
     }
 }
+
+/// Offers a way on while a quota window is at least 80% used.
+struct QuotaOverflowBanner: View {
+    let store: TarmacWorkspaceStore
+    let splitState: WindowSplitState
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            if let alert = QuotaPolicyEngine.overflowAlert(
+                claude: store.snapshot.claudeQuota, codex: store.snapshot.codexQuota, now: context.date
+            ) {
+                content(alert)
+            }
+        }
+    }
+
+    private func content(_ alert: QuotaOverflowAlert) -> some View {
+        let session = splitState.selectedSessionId.flatMap { store.snapshot.session(withId: $0) }
+        // A session on Console credits does not use up this quota.
+        let isAffected = session?.provider == alert.provider && session?.usesApiCreditOverflow == false
+            && session?.status != .settled
+        return HStack(spacing: 10) {
+            Label(
+                "\(name(alert.provider)) \(alert.windowLabel) quota is \(Int(alert.window.utilization * 100))% used"
+                    + (alert.window.resetsAt.map { ", resets \($0.formatted(.relative(presentation: .named)))" } ?? ""),
+                systemImage: "gauge.with.dots.needle.67percent"
+            )
+            Spacer()
+            if let session, isAffected {
+                if let other = alert.alternative {
+                    Button("Continue in \(name(other))") {
+                        store.execute(session.id, with: ExecutionTarget(
+                            provider: other, model: "", effort: session.effortLevel
+                        ))
+                    }
+                }
+                if alert.provider == .claude {
+                    if store.hasConsoleCredits {
+                        Button("Continue on Console Credits") {
+                            store.execute(session.id, with: ExecutionTarget(
+                                model: session.model, effort: session.effortLevel, usesConsoleCredits: true
+                            ))
+                        }
+                    } else {
+                        Button("Set Up Console Credits…") { splitState.isEditingConsoleCredits = true }
+                    }
+                }
+            }
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.18))
+    }
+
+    private func name(_ provider: AgentProvider) -> String { provider == .claude ? "Claude" : "Codex" }
+}

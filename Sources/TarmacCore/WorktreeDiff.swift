@@ -19,6 +19,10 @@ public enum WorktreeDiff {
     /// Everything a session changed: commits since it branched off the main checkout, plus
     /// uncommitted and untracked files.
     public static func load(directory: String, projectRoot: String) throws -> [DiffLine] {
+        parse(try text(directory: directory, projectRoot: projectRoot))
+    }
+
+    static func text(directory: String, projectRoot: String) throws -> String {
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-index-\(UUID().uuidString)").path
         defer { unlink(index) }
         var environment = ProcessInfo.processInfo.environment
@@ -37,7 +41,7 @@ public enum WorktreeDiff {
         try? FileManager.default.copyItem(atPath: realIndex, toPath: index)
         environment["GIT_INDEX_FILE"] = index
         _ = try git(["add", "--all"])
-        return parse(try git(["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--find-renames", base]))
+        return try git(["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--find-renames", base])
     }
 
     public static func parse(_ diff: String) -> [DiffLine] {

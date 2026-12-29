@@ -84,6 +84,16 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleShell(_ sender: Any?) { activeSplitState?.toggleShell() }
     @objc private func toggleResume(_ sender: Any?) { activeSplitState?.toggleResume() }
     @objc private func toggleDiff(_ sender: Any?) { activeSplitState?.toggleDiff() }
+    @objc private func startReview(_ sender: Any?) { activeSplitState?.startReview() }
+    @objc private func executePlan(_ sender: Any?) {
+        guard let sessionId = activeSplitState?.selectedSessionId else { return NSSound.beep() }
+        workspaceStore.execute(sessionId)
+    }
+    @objc private func switchModel(_ sender: Any?) {
+        guard let state = activeSplitState, let sessionId = state.selectedSessionId else { return NSSound.beep() }
+        state.switchingSessionId = sessionId
+    }
+    @objc private func editConsoleCredits(_ sender: Any?) { activeSplitState?.isEditingConsoleCredits = true }
     @objc private func allowApproval(_ sender: Any?) { resolveFirstApproval(allow: true) }
     @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
 
@@ -104,6 +114,8 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(item("Console Credits…", #selector(editConsoleCredits(_:)), ""))
+        appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit Tarmac",
             action: #selector(NSApplication.terminate(_:)),
@@ -145,6 +157,14 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         panesMenuItem.submenu = panesMenu
         mainMenu.addItem(panesMenuItem)
 
+        let sessionMenuItem = NSMenuItem()
+        let sessionMenu = NSMenu(title: "Session")
+        sessionMenu.addItem(item("Cross-Model Review", #selector(startReview(_:)), "r", shift: true))
+        sessionMenu.addItem(item("Execute Plan in Fresh Session", #selector(executePlan(_:)), ""))
+        sessionMenu.addItem(item("Switch Model…", #selector(switchModel(_:)), ""))
+        sessionMenuItem.submenu = sessionMenu
+        mainMenu.addItem(sessionMenuItem)
+
         let inboxMenuItem = NSMenuItem()
         let inboxMenu = NSMenu(title: "Inbox")
         inboxMenu.addItem(item("Jump to Next Blocked / Review Session", #selector(jumpToNextAttentionSession(_:)), "u", shift: true))
@@ -178,6 +198,7 @@ struct TarmacShellView: View {
                     .frame(minWidth: SplitLayoutGuardrails.minimumRequiredWidth(for: splitState.rootNode), minHeight: 320)
             }
 
+            QuotaOverflowBanner(store: store, splitState: splitState)
             QuotaStatusBarView(
                 snapshot: store.snapshot,
                 statusBanner: store.statusBanner,
@@ -186,6 +207,14 @@ struct TarmacShellView: View {
         }
         .sheet(isPresented: $splitState.isCreatingSession) {
             NewSessionSheet(store: store) { splitState.select($0) }
+        }
+        .sheet(isPresented: $splitState.isEditingConsoleCredits) { ConsoleCreditsSheet(store: store) }
+        .sheet(isPresented: Binding(
+            get: { splitState.switchingSessionId != nil }, set: { if !$0 { splitState.switchingSessionId = nil } }
+        )) {
+            if let session = splitState.switchingSessionId.flatMap({ store.snapshot.session(withId: $0) }) {
+                SwitchModelSheet(store: store, session: session)
+            }
         }
     }
 }

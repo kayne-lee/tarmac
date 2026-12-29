@@ -145,6 +145,7 @@ public actor CodexAppServerDriver {
                 threadId: existingThreadId,
                 cwd: request.workingDirectory,
                 model: request.model,
+                isReadOnly: request.isReadOnly,
                 environment: request.extraEnvironment
             )
         } else {
@@ -152,6 +153,7 @@ public actor CodexAppServerDriver {
                 id: rpcId,
                 cwd: request.workingDirectory,
                 model: request.model,
+                isReadOnly: request.isReadOnly,
                 environment: request.extraEnvironment
             )
         }

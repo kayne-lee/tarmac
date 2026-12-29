@@ -116,6 +116,10 @@ public enum ClaudeLaunchBuilder {
             // shortcut: Claude asks in plain text instead, until Tarmac can show and answer its questions.
             "--disallowedTools", "AskUserQuestion"
         ]
+        if request.isReadOnly {
+            // Without Bash, edits or MCP servers there is nothing left that can write.
+            args += ["--tools", "Read,Glob,Grep", "--strict-mcp-config"]
+        }
         if !request.model.isEmpty {
             args += ["--model", request.model]
         }

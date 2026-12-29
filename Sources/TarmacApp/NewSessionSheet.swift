@@ -13,6 +13,7 @@ struct NewSessionSheet: View {
     @State private var model = ""
     @State private var effort = "medium"
     @State private var usesWorktree = true
+    @State private var usesConsoleCredits = false
     @State private var isCreating = false
     @State private var errorMessage: String?
 
@@ -36,6 +37,9 @@ struct NewSessionSheet: View {
                 ForEach(["low", "medium", "high"], id: \.self) { Text($0.capitalized).tag($0) }
             }
             Toggle("Work in an isolated worktree", isOn: $usesWorktree)
+            if provider == .claude, store.hasConsoleCredits {
+                Toggle("Bill to Console credits instead of the subscription", isOn: $usesConsoleCredits)
+            }
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)
             }
@@ -88,7 +92,8 @@ struct NewSessionSheet: View {
                     provider: provider,
                     model: model.trimmingCharacters(in: .whitespaces),
                     effortLevel: effort,
-                    usesWorktree: usesWorktree
+                    usesWorktree: usesWorktree,
+                    usesConsoleCredits: usesConsoleCredits
                 )
                 onCreated(session.id)
                 dismiss()

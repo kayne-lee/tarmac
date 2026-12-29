@@ -4,16 +4,26 @@ import Observation
 import TarmacCore
 
 enum HandoffError: Error, LocalizedError {
-    case turnInProgress, notStarted, billedToCredits, openInTerminal
+    case turnInProgress, notStarted, billedToCredits, readOnly, openInTerminal
 
     var errorDescription: String? {
         switch self {
         case .turnInProgress: "Wait for the current turn to finish, or stop it, before continuing in the CLI"
         case .notStarted: "Send a first prompt before continuing this session in the CLI"
         case .billedToCredits: "This session is billed to Console credits; the CLI would bill your subscription"
+        case .readOnly: "This session is read-only; the CLI would let the agent change files"
         case .openInTerminal: "This session is open in a terminal. End it there first."
         }
     }
+}
+
+/// What a fresh session that carries out a plan runs on.
+struct ExecutionTarget: Equatable {
+    var provider = AgentProvider.claude
+    /// Empty for the CLI's own default.
+    var model = "claude-sonnet-5-5"
+    var effort = "medium"
+    var usesConsoleCredits = false
 }
 
 /// Shared reactive store across all Tarmac windows backed by GRDB `ValueObservation`.
@@ -27,6 +37,10 @@ final class TarmacWorkspaceStore {
     private(set) var sendingSessionIds: Set<String> = []
     /// Sessions continued in a CLI. Two processes must never write to one agent session.
     private(set) var handedOffSessionIds: Set<String> = []
+    /// Sessions that are writing a handoff, and where the plan goes next.
+    private(set) var pendingExecutions: [String: ExecutionTarget] = [:]
+    /// Remembered apart from the Keychain, which may ask for permission on every read.
+    private(set) var hasConsoleCredits = UserDefaults.standard.bool(forKey: "hasConsoleCredits")
     /// Unsent prompts by session id.
     var drafts: [String: String] = [:]
 
@@ -74,6 +88,7 @@ final class TarmacWorkspaceStore {
             liveText[sessionId, default: ""] += delta
         case let .turnCompleted(sessionId, _, _), let .sessionExited(sessionId, _):
             liveText[sessionId] = nil
+            finishHandoff(event, sessionId)
         case .approvalRequested, .approvalCancelled, .quotaUpdated:
             break
         }
@@ -105,6 +120,7 @@ final class TarmacWorkspaceStore {
             let request = try database.launchRequest(sessionId: sessionId)
             guard request.nativeSessionId?.isEmpty == false else { throw HandoffError.notStarted }
             guard !request.usesApiCreditOverflow else { throw HandoffError.billedToCredits }
+            guard !request.isReadOnly else { throw HandoffError.readOnly }
             handedOffSessionIds.insert(sessionId)
             await supervisor.terminate(sessionId: sessionId)
             return request
@@ -118,7 +134,86 @@ final class TarmacWorkspaceStore {
         handedOffSessionIds.remove(sessionId)
     }
 
+    // MARK: - Quota stretching
+
+    func setConsoleKey(_ key: String) throws {
+        try ConsoleKeychain.setApiKey(key)
+        hasConsoleCredits = !key.isEmpty
+        UserDefaults.standard.set(hasConsoleCredits, forKey: "hasConsoleCredits")
+    }
+
+    func switchModel(_ sessionId: String, model: String, effort: String) {
+        guard !handedOffSessionIds.contains(sessionId) else { return report(HandoffError.openInTerminal) }
+        // Between "send" and "running" the database still says idle.
+        guard sendingSessionIds.insert(sessionId).inserted else { return report(HandoffError.turnInProgress) }
+        Task {
+            defer { sendingSessionIds.remove(sessionId) }
+            do {
+                try await workflow?.switchModel(of: sessionId, model: model, effortLevel: effort)
+            } catch {
+                report(error)
+            }
+        }
+    }
+
+    /// Asks the agent for a handoff. `finishHandoff` starts the fresh session once it is written.
+    func execute(_ sessionId: String, with target: ExecutionTarget = ExecutionTarget()) {
+        guard !handedOffSessionIds.contains(sessionId) else { return report(HandoffError.openInTerminal) }
+        guard let session = snapshot.session(withId: sessionId), session.status != .running,
+              session.status != .waitingApproval, !sendingSessionIds.contains(sessionId), pendingExecutions[sessionId] == nil
+        else { return report(SessionWorkflowError.turnInProgress) }
+        guard session.nativeSessionId?.isEmpty == false else { return report(SessionWorkflowError.noPlan) }
+        pendingExecutions[sessionId] = target
+        statusBanner = "“\(session.title)” is writing a handoff…"
+        Task {
+            if await !send(HandoffDocument.request, to: sessionId) { pendingExecutions[sessionId] = nil }
+        }
+    }
+
+    private func finishHandoff(_ event: AgentSessionEvent, _ sessionId: String) {
+        guard let target = pendingExecutions.removeValue(forKey: sessionId), let workflow else { return }
+        guard case .turnCompleted(_, _, failed: false) = event else { return report(SessionWorkflowError.noHandoff) }
+        Task {
+            do {
+                let prepared = try await workflow.prepareExecution(
+                    of: sessionId, provider: target.provider, model: target.model,
+                    effortLevel: target.effort, usesConsoleCredits: target.usesConsoleCredits
+                )
+                await start(prepared)
+            } catch {
+                report(error)
+            }
+        }
+    }
+
+    /// `Cmd+Shift+R`. Returns the reviewing session.
+    func startReview(of sessionId: String) async -> String? {
+        guard !handedOffSessionIds.contains(sessionId) else {
+            report(HandoffError.openInTerminal)
+            return nil
+        }
+        guard let workflow else { return nil }
+        do {
+            let prepared = try await workflow.prepareReview(of: sessionId)
+            Task { await start(prepared) }
+            return prepared.session.id
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
+    private func start(_ prepared: PreparedSession) async {
+        if await send(prepared.prompt, to: prepared.session.id) {
+            statusBanner = "Started “\(prepared.session.title)”"
+        } else {
+            // Launching can fail, for example without the CLI. Keep the text for another try.
+            drafts[prepared.session.id] = prepared.prompt
+        }
+    }
+
     func interrupt(_ session: SessionRecord) {
+        pendingExecutions[session.id] = nil
         Task {
             do { try await supervisor?.interrupt(sessionId: session.id) } catch { report(error) }
         }

@@ -140,10 +140,12 @@ public enum CodexRpcCodec {
         id: String,
         cwd: String,
         model: String,
+        isReadOnly: Bool = false,
         environment: [String: String] = [:]
     ) throws -> Data {
         var params: [String: Any] = ["cwd": cwd, "config": shellConfig(environment)]
         if !model.isEmpty { params["model"] = model }
+        if isReadOnly { params.merge(readOnlyPolicy) { $1 } }
         return try encodeRequest(id: id, method: "thread/start", params: params)
     }
 
@@ -152,6 +154,7 @@ public enum CodexRpcCodec {
         threadId: String,
         cwd: String,
         model: String,
+        isReadOnly: Bool = false,
         environment: [String: String] = [:]
     ) throws -> Data {
         var params: [String: Any] = [
@@ -160,8 +163,12 @@ public enum CodexRpcCodec {
             "config": shellConfig(environment)
         ]
         if !model.isEmpty { params["model"] = model }
+        if isReadOnly { params.merge(readOnlyPolicy) { $1 } }
         return try encodeRequest(id: id, method: "thread/resume", params: params)
     }
+
+    /// `never` also denies requests to leave the sandbox, so no approval can widen it.
+    private static let readOnlyPolicy = ["sandbox": "read-only", "approvalPolicy": "never"]
 
     /// All threads share one app-server process, so per-worktree variables such as PORT_BASE go
     /// through the thread's shell config instead of the process environment.
