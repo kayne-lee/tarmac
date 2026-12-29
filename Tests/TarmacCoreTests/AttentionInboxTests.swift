@@ -104,7 +104,7 @@ struct AttentionInboxTests {
         try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
         for args in [
             ["init", "-q", "-b", "main"],
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]
+            ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]
         ] {
             _ = try ProcessGroupReaper.runCommand(executable: "/usr/bin/git", arguments: args, workingDirectory: repo)
         }
@@ -165,7 +165,7 @@ struct AttentionInboxTests {
         #expect(await !supervisor.isActive(sessionId: id))
 
         // Commits on a detached HEAD would be lost.
-        for args in [["checkout", "-q", "--detach"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] {
+        for args in [["checkout", "-q", "--detach"], ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] {
             _ = try ProcessGroupReaper.runCommand(executable: "/usr/bin/git", arguments: args, workingDirectory: path)
         }
         await #expect(throws: WorktreeSandboxError.self) { try await workflow.settle(sessionId: id) }
@@ -205,8 +205,36 @@ struct AttentionInboxTests {
         try db.upsertApproval(PendingApprovalRecord(
             sessionId: "s", requestId: "r", toolName: "Bash", summary: "x", rawPayloadJson: "{}"
         ))
-        try SessionWorkflow(database: db, supervisor: LocalSessionSupervisor(database: db)).recoverAfterRestart()
+        // Quitting interrupted the first settle; the second worktree still has an open session.
+        for (slug, statuses) in [("cut", [SessionStatus.settled]), ("shared", [.settled, .idle])] {
+            let worktree = try db.insertWorktree {
+                WorktreeRecord(projectId: "p", slug: slug, branchName: slug, path: "/owned/\(slug)", portBase: $0)
+            }
+            for status in statuses {
+                try db.upsertSession(SessionRecord(
+                    id: "\(slug)-\(status.rawValue)", projectId: "p", worktreeId: worktree.id, title: "S",
+                    provider: .claude, model: "", status: status, attentionBucket: .done
+                ))
+            }
+        }
+        try SessionWorkflow(
+            database: db, supervisor: LocalSessionSupervisor(database: db),
+            sandbox: WorktreeSandbox(database: db, worktreesBaseDirectory: "/owned")
+        ).recoverAfterRestart()
         #expect(try db.fetchPendingApprovals().isEmpty)
         #expect(try db.fetchSession(id: "s")?.attentionBucket == .readyToReview)
+        #expect(try db.fetchSession(id: "cut-settled")?.attentionBucket == .readyToReview)
+        #expect(try db.fetchSession(id: "shared-settled")?.status == .settled)
+    }
+
+    @Test("Nothing starts once Tarmac is quitting")
+    func refusesLaunchAfterDrain() async throws {
+        let supervisor = LocalSessionSupervisor()
+        await supervisor.drainForRelaunch()
+        await #expect(throws: SessionWorkflowError.shuttingDown) {
+            try await supervisor.launch(LaunchSessionRequest(
+                sessionId: "s", projectId: "p", workingDirectory: "/tmp", provider: .claude, model: ""
+            ))
+        }
     }
 }

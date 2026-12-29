@@ -1,30 +1,15 @@
 import AppKit
-import GhosttyKit
-import GhosttyTerminal
 import SwiftUI
 import TarmacCore
 
 @MainActor
 final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
+    private var windowControllers: [TarmacWindowController] = []
     private lazy var workspaceStore = TarmacWorkspaceStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
-
-        let contentView = TarmacShellView(store: workspaceStore)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Tarmac"
-        window.titlebarAppearsTransparent = true
-        window.center()
-        window.contentView = NSHostingView(rootView: contentView)
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
+        openNewWindow()
 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -34,9 +19,16 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    /// Closing the last window and then keeping the agents running leaves the app without one.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { openNewWindow() }
+        return true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let workflow = workspaceStore.workflow else { return .terminateNow }
         let working = workspaceStore.snapshot.working.count
+            + workspaceStore.snapshot.needsYou.count { $0.status == .waitingApproval }
         if working > 0 {
             let alert = NSAlert()
             alert.messageText = working == 1 ? "An agent is still working" : "\(working) agents are still working"
@@ -52,29 +44,64 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    @objc private func newSession(_ sender: Any?) {
-        workspaceStore.isCreatingSession = true
+    /// Nil while a sheet is open, so shortcuts never act on a pane behind it.
+    private var activeSplitState: WindowSplitState? {
+        windowControllers.first { $0.window === NSApp.keyWindow }?.splitState
     }
 
+    private func openNewWindow(initialSessionId: String? = nil) {
+        let controller = TarmacWindowController(store: workspaceStore, initialSessionId: initialSessionId)
+        controller.onClose = { [weak self] closed in
+            self?.windowControllers.removeAll { $0 === closed }
+        }
+        if let lastFrame = windowControllers.last?.window?.frame {
+            controller.window?.setFrameOrigin(NSPoint(x: lastFrame.origin.x + 28, y: lastFrame.origin.y - 28))
+        } else {
+            controller.window?.center()
+        }
+        controller.showWindow(nil)
+        windowControllers.append(controller)
+    }
+
+    // MARK: - Menu Actions
+
+    @objc private func newWindow(_ sender: Any?) {
+        openNewWindow(initialSessionId: activeSplitState?.selectedSessionId)
+    }
+
+    @objc private func newSession(_ sender: Any?) { activeSplitState?.isCreatingSession = true }
+    @objc private func splitRight(_ sender: Any?) { activeSplitState?.splitFocused(axis: .horizontal) }
+    @objc private func splitDown(_ sender: Any?) { activeSplitState?.splitFocused(axis: .vertical) }
+    @objc private func closePane(_ sender: Any?) {
+        // A sheet or the last pane has nothing to close but its window.
+        guard let state = activeSplitState, state.rootNode.allLeaves.count > 1 else {
+            NSApp.keyWindow?.performClose(sender)
+            return
+        }
+        state.closePane(state.focusedPaneId)
+    }
+    @objc private func toggleZoom(_ sender: Any?) { activeSplitState?.toggleZoomFocusedPane() }
+    @objc private func toggleShell(_ sender: Any?) { activeSplitState?.toggleShell() }
+    @objc private func toggleResume(_ sender: Any?) { activeSplitState?.toggleResume() }
+    @objc private func toggleDiff(_ sender: Any?) { activeSplitState?.toggleDiff() }
     @objc private func allowApproval(_ sender: Any?) { resolveFirstApproval(allow: true) }
     @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
 
     private func resolveFirstApproval(allow: Bool) {
         // Holding the keys must not answer requests that were never on screen.
         if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
-        guard let sessionId = workspaceStore.selectedSessionId,
+        guard let sessionId = activeSplitState?.selectedSessionId,
               let approval = workspaceStore.snapshot.pendingApprovalsBySessionId[sessionId]?.first
         else { return NSSound.beep() }
         workspaceStore.resolveApproval(approval, allow: allow)
     }
 
-    @objc private func jumpToNextAttentionSession(_ sender: Any?) {
-        workspaceStore.jumpToNextAttentionSession()
-    }
+    @objc private func jumpToNextAttentionSession(_ sender: Any?) { activeSplitState?.jumpToNextAttentionSession() }
 
     private func installMainMenu() {
         let mainMenu = NSMenu()
 
+        // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(
@@ -87,7 +114,9 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
 
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(shiftItem("New Session…", #selector(newSession(_:)), "n"))
+        fileMenu.addItem(item("New Session…", #selector(newSession(_:)), "n", shift: true))
+        fileMenu.addItem(item("New Window", #selector(newWindow(_:)), "n"))
+        fileMenu.addItem(item("Close", #selector(closePane(_:)), "w"))
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -104,63 +133,49 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let panesMenuItem = NSMenuItem()
+        let panesMenu = NSMenu(title: "Panes")
+        panesMenu.addItem(item("Split Right", #selector(splitRight(_:)), "d"))
+        panesMenu.addItem(item("Split Down", #selector(splitDown(_:)), "d", shift: true))
+        panesMenu.addItem(item("Zoom Pane", #selector(toggleZoom(_:)), "\r", shift: true))
+        panesMenu.addItem(.separator())
+        panesMenu.addItem(item("Worktree Shell", #selector(toggleShell(_:)), "t"))
+        panesMenu.addItem(item("Continue in CLI", #selector(toggleResume(_:)), "t", shift: true))
+        panesMenu.addItem(item("Changes", #selector(toggleDiff(_:)), "e", shift: true))
+        panesMenuItem.submenu = panesMenu
+        mainMenu.addItem(panesMenuItem)
+
         let inboxMenuItem = NSMenuItem()
         let inboxMenu = NSMenu(title: "Inbox")
-        let nextItem = NSMenuItem(
-            title: "Jump to Next Blocked / Review Session",
-            action: #selector(jumpToNextAttentionSession(_:)),
-            keyEquivalent: "u"
-        )
-        nextItem.keyEquivalentModifierMask = [.command, .shift]
-        nextItem.target = self
-        inboxMenu.addItem(nextItem)
-        let allowItem = NSMenuItem(title: "Allow Request", action: #selector(allowApproval(_:)), keyEquivalent: "y")
-        allowItem.target = self
-        inboxMenu.addItem(allowItem)
-        inboxMenu.addItem(shiftItem("Deny Request", #selector(denyApproval(_:)), "y"))
+        inboxMenu.addItem(item("Jump to Next Blocked / Review Session", #selector(jumpToNextAttentionSession(_:)), "u", shift: true))
+        inboxMenu.addItem(item("Allow Request", #selector(allowApproval(_:)), "y"))
+        inboxMenu.addItem(item("Deny Request", #selector(denyApproval(_:)), "y", shift: true))
         inboxMenuItem.submenu = inboxMenu
         mainMenu.addItem(inboxMenuItem)
 
         NSApp.mainMenu = mainMenu
     }
 
-    private func shiftItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
+    private func item(_ title: String, _ action: Selector, _ key: String, shift: Bool = false) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = [.command, .shift]
+        item.keyEquivalentModifierMask = shift ? [.command, .shift] : [.command]
         item.target = self
         return item
     }
 }
 
 struct TarmacShellView: View {
-    @Bindable var store: TarmacWorkspaceStore
+    let store: TarmacWorkspaceStore
+    @Bindable var splitState: WindowSplitState
 
     var body: some View {
         VStack(spacing: 0) {
             NavigationSplitView {
-                AttentionInboxView(store: store)
+                AttentionInboxView(store: store, splitState: splitState)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
             } detail: {
-                if let session = store.selectedSession {
-                    SessionView(store: store, session: session)
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "airplane.departure")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.secondary)
-                        Text("Tarmac")
-                            .font(.title.bold())
-                        Text("Native Swift 6 + libghostty cockpit for Claude Code & Codex")
-                            .foregroundStyle(.secondary)
-                        Text("WAL Ready • \(store.snapshot.projectCount) projects • \(store.snapshot.totalSessionCount) sessions")
-                            .font(.caption.monospaced())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.quaternary, in: Capsule())
-                        Button("New Session ⇧⌘N") { store.isCreatingSession = true }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                SplitContainerView(splitState: splitState, rootNode: splitState.rootNode, zoomedPaneId: splitState.zoomedPaneId)
+                    .frame(minWidth: SplitLayoutGuardrails.minimumRequiredWidth(for: splitState.rootNode), minHeight: 320)
             }
 
             QuotaStatusBarView(
@@ -169,8 +184,8 @@ struct TarmacShellView: View {
                 onImportT3: { store.importFromT3Code() }
             )
         }
-        .sheet(isPresented: $store.isCreatingSession) {
-            NewSessionSheet(store: store) { store.selectedSessionId = $0 }
+        .sheet(isPresented: $splitState.isCreatingSession) {
+            NewSessionSheet(store: store) { splitState.select($0) }
         }
     }
 }

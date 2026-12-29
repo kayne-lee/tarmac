@@ -5,6 +5,8 @@ import TarmacCore
 struct SessionView: View {
     let store: TarmacWorkspaceStore
     let session: SessionRecord
+    /// True in the focused pane, unless a terminal or the changes cover the chat.
+    let hasFocus: Bool
 
     @State private var messages: [MessageRecord] = []
     @FocusState private var isComposerFocused: Bool
@@ -15,15 +17,19 @@ struct SessionView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
             transcript
             approvals
-            if session.status != .settled { composer }
+            if store.handedOffSessionIds.contains(session.id) {
+                Text("This session is open in a terminal. End it there to continue here.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+            } else if session.status != .settled {
+                composer
+            }
         }
         .task(id: session.id) {
-            messages = []
-            isComposerFocused = true
+            isComposerFocused = hasFocus
             guard let updates = store.database?.messageUpdates(sessionId: session.id) else { return }
             do {
                 for try await latest in updates { messages = latest }
@@ -31,33 +37,13 @@ struct SessionView: View {
                 store.report(error)
             }
         }
+        .onChange(of: session.id) { messages = [] }
+        .onChange(of: hasFocus) { isComposerFocused = hasFocus }
     }
 
     private var draft: String {
         get { store.drafts[session.id] ?? "" }
         nonmutating set { store.drafts[session.id] = newValue }
-    }
-
-    private var header: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.title).font(.headline).lineLimit(1)
-                Text([
-                    session.provider.rawValue,
-                    session.model.isEmpty ? "default model" : session.model,
-                    "effort: \(session.effortLevel)"
-                ].joined(separator: " • "))
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-            Spacer()
-            if session.status != .settled {
-                Button("Settle") { store.settle(session) }
-                    .help("End the agent, remove its worktree and move the session to Done. The branch is kept.")
-            }
-        }
-        .padding(12)
     }
 
     private var transcript: some View {

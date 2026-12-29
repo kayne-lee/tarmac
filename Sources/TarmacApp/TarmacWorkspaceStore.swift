@@ -3,17 +3,30 @@ import GRDB
 import Observation
 import TarmacCore
 
+enum HandoffError: Error, LocalizedError {
+    case turnInProgress, notStarted, billedToCredits, openInTerminal
+
+    var errorDescription: String? {
+        switch self {
+        case .turnInProgress: "Wait for the current turn to finish, or stop it, before continuing in the CLI"
+        case .notStarted: "Send a first prompt before continuing this session in the CLI"
+        case .billedToCredits: "This session is billed to Console credits; the CLI would bill your subscription"
+        case .openInTerminal: "This session is open in a terminal. End it there first."
+        }
+    }
+}
+
 /// Shared reactive store across all Tarmac windows backed by GRDB `ValueObservation`.
 @MainActor
 @Observable
 final class TarmacWorkspaceStore {
     private(set) var snapshot = AttentionInboxSnapshot()
     private(set) var statusBanner: String?
-    var selectedSessionId: String?
-    var isCreatingSession = false
     /// Text of turns still in progress. Finished turns come from the database.
     private(set) var liveText: [String: String] = [:]
     private(set) var sendingSessionIds: Set<String> = []
+    /// Sessions continued in a CLI. Two processes must never write to one agent session.
+    private(set) var handedOffSessionIds: Set<String> = []
     /// Unsent prompts by session id.
     var drafts: [String: String] = [:]
 
@@ -22,9 +35,9 @@ final class TarmacWorkspaceStore {
     private(set) var workflow: SessionWorkflow?
     private var observationCancellable: AnyDatabaseCancellable?
 
-    init() {
+    init(databasePath: String = TarmacDatabase.defaultPath()) {
         do {
-            let db = try TarmacDatabase(path: TarmacDatabase.defaultPath())
+            let db = try TarmacDatabase(path: databasePath)
             let sup = LocalSessionSupervisor(database: db)
             let workflow = SessionWorkflow(database: db, supervisor: sup)
             try workflow.recoverAfterRestart()
@@ -39,7 +52,7 @@ final class TarmacWorkspaceStore {
                     self?.statusBanner = "DB Error: \(error.localizedDescription)"
                 },
                 onChange: { [weak self] newSnapshot in
-                    // Zero background focus-stealing: never overwrite selectedSessionId automatically.
+                    // Zero background focus-stealing: updates never change what a window has selected.
                     self?.snapshot = newSnapshot
                 }
             )
@@ -48,21 +61,6 @@ final class TarmacWorkspaceStore {
             }
         } catch {
             self.statusBanner = "Failed to open Tarmac DB: \(error.localizedDescription)"
-        }
-    }
-
-    var selectedSession: SessionRecord? {
-        guard let selectedSessionId else { return nil }
-        return snapshot.session(withId: selectedSessionId)
-    }
-
-    /// `Cmd+Shift+U` — jumps directly to the next `Needs You` or `Ready to Review` session.
-    func jumpToNextAttentionSession() {
-        if let nextId = AttentionInboxNavigator.nextActionableSessionId(
-            from: snapshot,
-            after: selectedSessionId
-        ) {
-            selectedSessionId = nextId
         }
     }
 
@@ -83,7 +81,9 @@ final class TarmacWorkspaceStore {
 
     /// Returns false when the prompt did not reach the agent.
     func send(_ prompt: String, to sessionId: String) async -> Bool {
-        guard let supervisor, sendingSessionIds.insert(sessionId).inserted else { return false }
+        guard let supervisor, !handedOffSessionIds.contains(sessionId),
+              sendingSessionIds.insert(sessionId).inserted
+        else { return false }
         defer { sendingSessionIds.remove(sessionId) }
         do {
             try await supervisor.sendPrompt(sessionId: sessionId, prompt: prompt)
@@ -92,6 +92,30 @@ final class TarmacWorkspaceStore {
             report(error)
             return false
         }
+    }
+
+    /// Ends Tarmac's own agent process between turns, so a CLI can continue the session.
+    func beginHandoff(_ sessionId: String) async -> LaunchSessionRequest? {
+        guard let supervisor, let database, !handedOffSessionIds.contains(sessionId) else { return nil }
+        do {
+            let status = try database.fetchSession(id: sessionId)?.status
+            guard status != .running, status != .waitingApproval, !sendingSessionIds.contains(sessionId) else {
+                throw HandoffError.turnInProgress
+            }
+            let request = try database.launchRequest(sessionId: sessionId)
+            guard request.nativeSessionId?.isEmpty == false else { throw HandoffError.notStarted }
+            guard !request.usesApiCreditOverflow else { throw HandoffError.billedToCredits }
+            handedOffSessionIds.insert(sessionId)
+            await supervisor.terminate(sessionId: sessionId)
+            return request
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
+    func endHandoff(_ sessionId: String) {
+        handedOffSessionIds.remove(sessionId)
     }
 
     func interrupt(_ session: SessionRecord) {
@@ -116,10 +140,13 @@ final class TarmacWorkspaceStore {
     }
 
     func settle(_ session: SessionRecord) {
+        guard !handedOffSessionIds.contains(session.id) else { return report(HandoffError.openInTerminal) }
         Task {
             do {
                 try await workflow?.settle(sessionId: session.id)
             } catch {
+                // The agent may have been stopped in the middle of a turn.
+                if snapshot.session(withId: session.id)?.status != .running { liveText[session.id] = nil }
                 let alert = NSAlert()
                 alert.alertStyle = .critical
                 alert.messageText = "Settle “\(session.title)” anyway?"

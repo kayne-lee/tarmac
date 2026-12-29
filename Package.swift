@@ -32,6 +32,10 @@ let package = Package(
         .testTarget(
             name: "TarmacCoreTests",
             dependencies: ["TarmacCore"]
+        ),
+        .testTarget(
+            name: "TarmacAppTests",
+            dependencies: ["TarmacApp"]
         )
     ]
 )

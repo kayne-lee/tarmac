@@ -9,6 +9,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     private var providerBySessionId: [String: AgentProvider] = [:]
     private let continuation: AsyncStream<AgentSessionEvent>.Continuation
     private let mergedStream: AsyncStream<AgentSessionEvent>
+    private var isShuttingDown = false
     private var forwardingTasks: [Task<Void, Never>] = []
 
     public init(
@@ -45,6 +46,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     }
 
     public func launch(_ request: LaunchSessionRequest) async throws {
+        guard !isShuttingDown else { throw SessionWorkflowError.shuttingDown }
         switch request.provider {
         case .claude:
             try await claudeDriver.launch(request)
@@ -52,6 +54,11 @@ public actor LocalSessionSupervisor: SessionSupervisor {
             _ = try await codexDriver.launchSession(request)
         }
         providerBySessionId[request.sessionId] = request.provider
+        if isShuttingDown {
+            // It started too late for the drain to see it.
+            await terminate(sessionId: request.sessionId)
+            throw SessionWorkflowError.shuttingDown
+        }
     }
 
     public func sendPrompt(sessionId: String, prompt: String) async throws {
@@ -133,6 +140,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     }
 
     public func drainForRelaunch() async {
+        isShuttingDown = true
         await claudeDriver.drainAll()
         await codexDriver.shutdown()
         for task in forwardingTasks {

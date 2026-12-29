@@ -5,11 +5,13 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
     case notFound
     case worktreeRemoved
     case settled
+    case shuttingDown
 
     public var errorDescription: String? {
         switch self {
         case .notFound: return "This session no longer exists"
         case .worktreeRemoved: return "This session's worktree was removed. Start a new session to continue."
+        case .shuttingDown: return "Tarmac is quitting"
         case .settled: return "This session is settled. Start a new session to continue."
         }
     }
@@ -41,6 +43,16 @@ public struct SessionWorkflow: Sendable {
                     Column("status").set(to: SessionStatus.idle.rawValue),
                     Column("attentionBucket").set(to: AttentionBucket.readyToReview.rawValue)
                 )
+            // Quitting while a settle was removing the worktree left it behind; let the user settle again.
+            for worktree in try WorktreeRecord.filter(Column("settledAt") == nil).fetchAll(db) where sandbox.isOwned(worktree) {
+                let sessions = try SessionRecord
+                    .filter(Column("worktreeId") == worktree.id).order(Column("updatedAt").desc).fetchAll(db)
+                guard var last = sessions.first, sessions.allSatisfy({ $0.status == .settled }) else { continue }
+                try last.updateChanges(db) {
+                    $0.status = .idle
+                    $0.attentionBucket = .readyToReview
+                }
+            }
         }
     }
 

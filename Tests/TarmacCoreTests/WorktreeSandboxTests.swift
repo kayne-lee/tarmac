@@ -25,6 +25,7 @@ struct WorktreeSandboxTests {
         try git(["init", "-b", "main"])
         try git(["config", "user.email", "test@tarmac.dev"])
         try git(["config", "user.name", "Tarmac Test"])
+        try git(["config", "commit.gpgsign", "false"])
 
         // Create lockfile + tracked file + t3.json
         try "{\"lockfileVersion\": 3}\n".write(

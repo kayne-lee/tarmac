@@ -2,10 +2,11 @@ import SwiftUI
 import TarmacCore
 
 struct AttentionInboxView: View {
-    @Bindable var store: TarmacWorkspaceStore
+    let store: TarmacWorkspaceStore
+    let splitState: WindowSplitState
 
     var body: some View {
-        List(selection: $store.selectedSessionId) {
+        List(selection: Binding(get: { splitState.selectedSessionId }, set: { splitState.select($0) })) {
             bucketSection(
                 title: "Needs You",
                 systemImage: "exclamationmark.circle.fill",
@@ -42,7 +43,7 @@ struct AttentionInboxView: View {
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Button {
-                    store.jumpToNextAttentionSession()
+                    splitState.jumpToNextAttentionSession()
                 } label: {
                     Label("Next Blocked", systemImage: "arrow.uturn.right")
                     Spacer()
