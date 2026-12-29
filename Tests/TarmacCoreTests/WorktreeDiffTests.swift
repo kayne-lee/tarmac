@@ -44,6 +44,9 @@ struct WorktreeDiffTests {
         #expect(lines.filter { $0.kind == .file }.map(\.text) == ["a.txt", "b.txt", "c.txt"])
         #expect(lines.filter { $0.kind == .added }.map(\.text) == ["-- 2", "2b", "committed", "untracked"])
 
+        let crlf = WorktreeDiff.parse("diff --git a/w b/w\n@@ -1,2 +1,2 @@\n x\r\n-y\r\n+Y\r\ndiff --git a/v b/v\n")
+        #expect(crlf.map(\.kind) == [.file, .hunk, .context, .removed, .added, .file])
+
         let rows = WorktreeDiff.sideBySide(lines.filter { $0.kind != .file && $0.kind != .hunk })
         #expect(rows[1].left?.text == "two" && rows[1].right?.text == "-- 2")
         #expect(rows[2].left == nil && rows[2].right?.newNumber == 3)

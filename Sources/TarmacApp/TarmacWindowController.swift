@@ -16,6 +16,7 @@ final class WindowSplitState {
     private(set) var terminals: [UUID: [PaneTerminal]] = [:]
     var focusedPaneId: UUID
     var isCreatingSession = false
+    @ObservationIgnored private var isClosed = false
     @ObservationIgnored var containerWidth: Double = 1000.0
 
     init(store: TarmacWorkspaceStore, initialSessionId: String? = nil) {
@@ -114,8 +115,8 @@ final class WindowSplitState {
         guard !store.handedOffSessionIds.contains(sessionId) else { return store.report(HandoffError.openInTerminal) }
         Task {
             guard let request = await store.beginHandoff(sessionId) else { return }
-            // The pane may be gone or show another session by now.
-            guard let current = rootNode.leaf(withId: pane.id), current.sessionId == sessionId,
+            // The window or pane may be gone, or show another session by now.
+            guard !isClosed, let current = rootNode.leaf(withId: pane.id), current.sessionId == sessionId,
                   let command = SplitLayoutEngine.resumeCommand(for: request)
             else { return store.endHandoff(sessionId) }
             addTerminal(to: current, mode: .terminalResume, request: request, command: command)
@@ -129,6 +130,7 @@ final class WindowSplitState {
 
     /// Ends everything the window runs.
     func close() {
+        isClosed = true
         for paneId in Array(terminals.keys) { removeTerminals(paneId) { _ in true } }
         registry.prune(keeping: [])
     }
@@ -147,15 +149,22 @@ final class WindowSplitState {
             waitAfterCommand: command != nil // Keeps a failing CLI's message on screen.
         ))
         terminal.state.onClose = { [weak self, id = terminal.id] _ in
-            self?.removeTerminals(pane.id) { $0.id == id }
+            self?.removeTerminals(pane.id, hasExited: true) { $0.id == id }
         }
         terminals[pane.id, default: []].append(terminal)
     }
 
-    private func removeTerminals(_ paneId: UUID, where shouldRemove: (PaneTerminal) -> Bool) {
+    private func removeTerminals(_ paneId: UUID, hasExited: Bool = false, where shouldRemove: (PaneTerminal) -> Bool) {
         for terminal in (terminals[paneId] ?? []).filter(shouldRemove) {
             terminals[paneId]?.removeAll { $0.id == terminal.id }
-            if terminal.mode == .terminalResume, let sessionId = terminal.sessionId { store.endHandoff(sessionId) }
+            if terminal.mode == .terminalResume, let sessionId = terminal.sessionId {
+                // shortcut: Ghostty does not tell when a CLI it stopped is gone, so wait. Watch its pid once Ghostty exposes it.
+                let delay = hasExited ? Duration.zero : .seconds(3)
+                Task { [store] in
+                    try? await Task.sleep(for: delay)
+                    store.endHandoff(sessionId)
+                }
+            }
             if let pane = rootNode.leaf(withId: paneId), pane.mode == terminal.mode, pane.sessionId == terminal.sessionId {
                 updatePane(paneId) { $0.mode = .chat }
             }

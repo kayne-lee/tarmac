@@ -87,6 +87,50 @@ struct WindowTests {
         }
     }
 
+    private func expectUsablePanes(_ state: WindowSplitState, _ count: Int) async {
+        await waitUntil {
+            let shown = state.rootNode.allLeaves
+                .map { state.registry.view(for: $0.id, splitState: state) }
+                .filter { $0.window != nil }
+            return shown.count == count && shown.allSatisfy { $0.frame.width >= 450 && $0.frame.height >= 120 }
+        }
+    }
+
+    @Test("Nested splits and unzooming keep every pane at a usable size", .timeLimit(.minutes(1)))
+    func laysOutNestedSplits() async throws {
+        try await withStore { store, _ in
+            for (axes, width) in [([SplitAxis.horizontal, .horizontal], 1700.0), ([.horizontal, .vertical], 1320), ([.vertical, .horizontal], 1320)] {
+                let controller = open(store, "a")
+                controller.window?.setContentSize(NSSize(width: width, height: 840))
+                let state = controller.splitState
+                await expectUsablePanes(state, 1)
+                await waitUntil { state.containerWidth > (axes == [.horizontal, .horizontal] ? 1352 : 901) }
+                for (index, axis) in axes.enumerated() {
+                    state.splitFocused(axis: axis)
+                    await expectUsablePanes(state, index + 2)
+                }
+                state.toggleZoomFocusedPane()
+                await expectUsablePanes(state, 1)
+                state.toggleZoomFocusedPane()
+                await expectUsablePanes(state, 3)
+                controller.close()
+            }
+        }
+    }
+
+    @Test("Closing a window while its session moves to the CLI gives the session back", .timeLimit(.minutes(1)))
+    func closesDuringHandoff() async throws {
+        try await withStore { store, _ in
+            try store.database?.updateSession(id: "a") { $0.nativeSessionId = "n" }
+            let controller = open(store, "a")
+            controller.splitState.toggleResume()
+            controller.close()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(controller.splitState.terminals.isEmpty)
+            #expect(store.handedOffSessionIds.isEmpty)
+        }
+    }
+
     @Test("Windows select on their own and free everything when closed", .timeLimit(.minutes(1)))
     func separatesWindows() async throws {
         try await withStore { store, _ in

@@ -28,6 +28,7 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let workflow = workspaceStore.workflow else { return .terminateNow }
         let working = workspaceStore.snapshot.working.count
+            + workspaceStore.snapshot.needsYou.count { $0.status == .waitingApproval }
         if working > 0 {
             let alert = NSAlert()
             alert.messageText = working == 1 ? "An agent is still working" : "\(working) agents are still working"
@@ -71,6 +72,14 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func newSession(_ sender: Any?) { activeSplitState?.isCreatingSession = true }
     @objc private func splitRight(_ sender: Any?) { activeSplitState?.splitFocused(axis: .horizontal) }
     @objc private func splitDown(_ sender: Any?) { activeSplitState?.splitFocused(axis: .vertical) }
+    @objc private func closePane(_ sender: Any?) {
+        // A sheet or the last pane has nothing to close but its window.
+        guard let state = activeSplitState, state.rootNode.allLeaves.count > 1 else {
+            NSApp.keyWindow?.performClose(sender)
+            return
+        }
+        state.closePane(state.focusedPaneId)
+    }
     @objc private func toggleZoom(_ sender: Any?) { activeSplitState?.toggleZoomFocusedPane() }
     @objc private func toggleShell(_ sender: Any?) { activeSplitState?.toggleShell() }
     @objc private func toggleResume(_ sender: Any?) { activeSplitState?.toggleResume() }
@@ -107,6 +116,7 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(item("New Session…", #selector(newSession(_:)), "n", shift: true))
         fileMenu.addItem(item("New Window", #selector(newWindow(_:)), "n"))
+        fileMenu.addItem(item("Close", #selector(closePane(_:)), "w"))
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 

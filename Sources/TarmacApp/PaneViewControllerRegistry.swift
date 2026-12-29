@@ -76,8 +76,11 @@ struct PaneView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { splitState.focusedPaneId = paneId }
-            .onChange(of: session?.status == .settled) { _, isSettled in
-                if isSettled { splitState.closeTerminals(paneId: paneId, sessionId: pane.sessionId) }
+            // Also those hidden behind another session: their worktree is gone.
+            .onChange(of: (splitState.terminals[paneId] ?? []).compactMap(\.sessionId).filter {
+                store.snapshot.session(withId: $0)?.status == .settled
+            }) { _, settled in
+                for id in settled { splitState.closeTerminals(paneId: paneId, sessionId: id) }
             }
         }
     }

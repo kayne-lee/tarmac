@@ -37,14 +37,15 @@ public enum WorktreeDiff {
         try? FileManager.default.copyItem(atPath: realIndex, toPath: index)
         environment["GIT_INDEX_FILE"] = index
         _ = try git(["add", "--all"])
-        return parse(try git(["diff", "--cached", "--no-color", "--no-ext-diff", "--find-renames", base]))
+        return parse(try git(["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--find-renames", base]))
     }
 
     public static func parse(_ diff: String) -> [DiffLine] {
         var lines: [DiffLine] = []
         var old = 0, new = 0
         var isInHunk = false
-        for raw in diff.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        // Swift sees "\r\n" as one character that is not equal to "\n".
+        for raw in diff.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init) {
             if raw.hasPrefix("diff --git ") {
                 isInHunk = false
                 let path = raw.range(of: " b/", options: .backwards).map { String(raw[$0.upperBound...]) }

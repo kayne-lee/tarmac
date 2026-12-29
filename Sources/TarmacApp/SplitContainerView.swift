@@ -78,7 +78,8 @@ final class SplitHostNSView: NSView {
                 child.autoresizingMask = []
                 splitView.addArrangedSubview(child)
             }
-            splitView.adjustSubviews()
+            // Unlike `adjustSubviews()`, this asks the delegate, which knows the ratio and the minimums.
+            splitView.resizeSubviews(withOldSize: splitView.bounds.size)
             return splitView
         }
     }
