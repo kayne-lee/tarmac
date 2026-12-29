@@ -4,8 +4,10 @@ import Foundation
 public enum AgentSessionEvent: Sendable {
     case textDelta(sessionId: String, delta: String)
     case approvalRequested(PendingApprovalRecord)
+    /// The agent withdrew a request before the user answered it.
+    case approvalCancelled(sessionId: String, requestId: String)
     case quotaUpdated(QuotaSnapshotRecord)
-    case turnCompleted(sessionId: String, costUsd: Double)
+    case turnCompleted(sessionId: String, costUsd: Double, failed: Bool)
     case sessionExited(sessionId: String, exitCode: Int32)
 }
 
@@ -51,7 +53,11 @@ public protocol SessionSupervisor: Actor {
     func launch(_ request: LaunchSessionRequest) async throws
     func sendPrompt(sessionId: String, prompt: String) async throws
     func resolveApproval(sessionId: String, requestId: String, allow: Bool) async throws
+    /// Stops the current turn but keeps the session.
     func interrupt(sessionId: String) async throws
+    /// Ends the agent process or thread so something else can resume the session.
+    func terminate(sessionId: String) async
+    func isActive(sessionId: String) async -> Bool
     func drainForRelaunch() async
     func events() -> AsyncStream<AgentSessionEvent>
 }

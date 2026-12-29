@@ -22,6 +22,14 @@ struct TarmacDatabaseTests {
             try String.fetchOne(conn, sql: "PRAGMA journal_mode")
         }
         #expect(journalMode?.lowercased() == "wal")
+
+        let tables = try db.pool.read { try String.fetchSet($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
+        #expect(tables.isSuperset(of: [
+            "projects", "worktrees", "sessions", "messages", "pending_approvals", "quota_snapshots"
+        ]))
+        #expect(throws: DatabaseError.self) {
+            try db.upsertSession(SessionRecord(projectId: "missing", title: "x", provider: .claude, model: "m"))
+        }
     }
 
     @Test("Allocates deterministic non-colliding PORT_BASE blocks per active worktree")
@@ -32,20 +40,40 @@ struct TarmacDatabaseTests {
         let project = ProjectRecord(name: "Tarmac", rootPath: "/tmp/tarmac")
         try db.upsertProject(project)
 
-        let p1 = try db.nextAvailablePortBase()
-        #expect(p1 == 10_000)
+        func add(_ slug: String) throws -> WorktreeRecord {
+            try db.insertWorktree { port in
+                WorktreeRecord(projectId: project.id, slug: slug, branchName: slug, path: "/tmp/wt/\(slug)", portBase: port)
+            }
+        }
+        var first = try add("a")
+        #expect(first.portBase == 10_000)
+        #expect(try add("b").portBase == 10_010)
 
-        let wt1 = WorktreeRecord(
-            projectId: project.id,
-            slug: "feat-a",
-            branchName: "feat/a",
-            path: "/tmp/wt/a",
-            portBase: p1
-        )
-        try db.upsertWorktree(wt1)
+        // A settled worktree gives back both its port block and its path.
+        first.settledAt = Date()
+        try db.upsertWorktree(first)
+        #expect(try add("a").portBase == 10_000)
+        #expect(throws: DatabaseError.self) { try add("a") }
+    }
 
-        let p2 = try db.nextAvailablePortBase()
-        #expect(p2 == 10_010)
+    @Test("Concurrent worktree inserts never share a port block")
+    func allocatesPortsConcurrently() async throws {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = ProjectRecord(name: "Tarmac", rootPath: "/tmp/tarmac")
+        try db.upsertProject(project)
+
+        let ports = try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 0..<20 {
+                group.addTask {
+                    try db.insertWorktree { port in
+                        WorktreeRecord(projectId: project.id, slug: "\(i)", branchName: "\(i)", path: "/tmp/\(i)", portBase: port)
+                    }.portBase
+                }
+            }
+            return try await group.reduce(into: Set<Int>()) { $0.insert($1) }
+        }
+        #expect(ports.count == 20)
     }
 
     @Test("Sorts Attention Inbox by bucket priority then recency")
