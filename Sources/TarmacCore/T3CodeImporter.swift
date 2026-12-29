@@ -82,10 +82,7 @@ public final class T3CodeImporter: Sendable {
             throw T3CodeImporterError.unreadableDatabase(error.localizedDescription)
         }
 
-        // Snapshot schema and rows inside short read-only transactions.
-        let snapshot = try sourceQueue.read { db in
-            try readSnapshot(from: db, maxThreadsPerProject: maxThreadsPerProject)
-        }
+        let snapshot = try readSnapshot(from: sourceQueue, maxThreadsPerProject: maxThreadsPerProject)
 
         var result = T3ImportResult(warnings: snapshot.warnings)
 
@@ -235,58 +232,58 @@ public final class T3CodeImporter: Sendable {
         var warnings: [String] = []
     }
 
-    private func readSnapshot(from db: Database, maxThreadsPerProject: Int) throws -> SourceSnapshot {
+    private func readSnapshot(from source: DatabaseQueue, maxThreadsPerProject: Int) throws -> SourceSnapshot {
         var snapshot = SourceSnapshot()
         let tables = Set(
-            try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+            try source.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
         )
 
         // 1. Projects
         if let projectTable = ["projection_projects", "projects"].first(where: { tables.contains($0) }) {
-            let cols = try tableColumns(projectTable, in: db)
-            snapshot.projects = try readProjects(from: db, table: projectTable, columns: cols)
+            let cols = try tableColumns(projectTable, in: source)
+            snapshot.projects = try readProjects(from: source, table: projectTable, columns: cols)
         } else {
             snapshot.warnings.append("No projects table found in T3 database.")
         }
 
         // 2. Session bindings (merge legacy projection_thread_sessions, v2 provider sessions, and runtime table)
         if tables.contains("projection_thread_sessions") {
-            let cols = try tableColumns("projection_thread_sessions", in: db)
+            let cols = try tableColumns("projection_thread_sessions", in: source)
             try mergeSessionBindings(
-                from: db,
+                from: source,
                 table: "projection_thread_sessions",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
         if tables.contains("orchestration_v2_projection_provider_sessions") {
-            let cols = try tableColumns("orchestration_v2_projection_provider_sessions", in: db)
+            let cols = try tableColumns("orchestration_v2_projection_provider_sessions", in: source)
             try mergeSessionBindings(
-                from: db,
+                from: source,
                 table: "orchestration_v2_projection_provider_sessions",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
         if tables.contains("provider_session_runtime") {
-            let cols = try tableColumns("provider_session_runtime", in: db)
+            let cols = try tableColumns("provider_session_runtime", in: source)
             try mergeRuntimeBindings(
-                from: db,
+                from: source,
                 table: "provider_session_runtime",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
 
-        let nativeIdByProviderThread = try readNativeThreadIds(from: db, tables: tables)
+        let nativeIdByProviderThread = try readNativeThreadIds(from: source, tables: tables)
 
         // 3. Threads (projection_threads preferred, plus orchestration_v2_projection_threads fallback)
         var seenThreadIds = Set<String>()
         for candidate in ["projection_threads", "orchestration_v2_projection_threads", "threads"] {
             guard tables.contains(candidate) else { continue }
-            let cols = try tableColumns(candidate, in: db)
+            let cols = try tableColumns(candidate, in: source)
             let rows = try readThreads(
-                from: db,
+                from: source,
                 table: candidate,
                 columns: cols,
                 nativeIdByProviderThread: nativeIdByProviderThread
@@ -312,13 +309,19 @@ public final class T3CodeImporter: Sendable {
         return snapshot
     }
 
-    private func tableColumns(_ table: String, in db: Database) throws -> Set<String> {
-        let rows = try Row.fetchAll(db, sql: "PRAGMA table_info(\(table))")
+    /// Every query runs in its own transaction and rows are decoded after it ends, so T3 Code's
+    /// writer and checkpoints are never held up for more than a few milliseconds.
+    private func fetchRows(from source: DatabaseQueue, sql: String) throws -> [Row] {
+        try source.read { try Row.fetchAll($0, sql: sql) }
+    }
+
+    private func tableColumns(_ table: String, in source: DatabaseQueue) throws -> Set<String> {
+        let rows = try fetchRows(from: source, sql: "PRAGMA table_info(\(table))")
         return Set(rows.compactMap { $0["name"] as String? })
     }
 
     private func readProjects(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>
     ) throws -> [RawProject] {
@@ -344,7 +347,7 @@ public final class T3CodeImporter: Sendable {
             sql += " WHERE \(deletedCol) IS NULL"
         }
 
-        let rows = try Row.fetchAll(db, sql: sql)
+        let rows = try fetchRows(from: source, sql: sql)
         return rows.compactMap { row in
             guard let id: String = row[idCol],
                   let rootPath: String = row[pathCol],
@@ -370,12 +373,12 @@ public final class T3CodeImporter: Sendable {
     }
 
     /// Maps T3's internal provider-thread ids to the session ids the CLIs can resume.
-    private func readNativeThreadIds(from db: Database, tables: Set<String>) throws -> [String: String] {
+    private func readNativeThreadIds(from source: DatabaseQueue, tables: Set<String>) throws -> [String: String] {
         let table = "orchestration_v2_projection_provider_threads"
         guard tables.contains(table),
-              try tableColumns(table, in: db).isSuperset(of: ["provider_thread_id", "payload_json"])
+              try tableColumns(table, in: source).isSuperset(of: ["provider_thread_id", "payload_json"])
         else { return [:] }
-        let rows = try Row.fetchAll(db, sql: "SELECT provider_thread_id, payload_json FROM \(table)")
+        let rows = try fetchRows(from: source, sql: "SELECT provider_thread_id, payload_json FROM \(table)")
         return rows.reduce(into: [:]) { ids, row in
             guard let id: String = row["provider_thread_id"],
                   let ref = Self.jsonObject(row["payload_json"])["nativeThreadRef"] as? [String: Any],
@@ -386,7 +389,7 @@ public final class T3CodeImporter: Sendable {
     }
 
     private func readThreads(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>,
         nativeIdByProviderThread: [String: String]
@@ -425,7 +428,7 @@ public final class T3CodeImporter: Sendable {
             sql += " WHERE " + hiddenCols.map { "\($0) IS NULL" }.joined(separator: " AND ")
         }
 
-        let rows = try Row.fetchAll(db, sql: sql)
+        let rows = try fetchRows(from: source, sql: sql)
         return rows.compactMap { row in
             guard let id: String = row[idCol],
                   let projectId: String = row[projectIdCol]
@@ -468,7 +471,7 @@ public final class T3CodeImporter: Sendable {
     }
 
     private func mergeSessionBindings(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>,
         into bindings: inout [String: RawSessionBinding]
@@ -487,7 +490,7 @@ public final class T3CodeImporter: Sendable {
             if !selectCols.contains(col) { selectCols.append(col) }
         }
 
-        let rows = try Row.fetchAll(db, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
+        let rows = try fetchRows(from: source, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
         for row in rows {
             guard let threadId: String = row[threadIdCol] else { continue }
             let provider = providerCol.flatMap { row[$0] as String? }
@@ -507,7 +510,7 @@ public final class T3CodeImporter: Sendable {
     }
 
     private func mergeRuntimeBindings(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>,
         into bindings: inout [String: RawSessionBinding]
@@ -522,7 +525,7 @@ public final class T3CodeImporter: Sendable {
             if !selectCols.contains(col) { selectCols.append(col) }
         }
 
-        let rows = try Row.fetchAll(db, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
+        let rows = try fetchRows(from: source, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
         for row in rows {
             guard let threadId: String = row[threadIdCol] else { continue }
             let provider = providerCol.flatMap { row[$0] as String? }
@@ -616,11 +619,8 @@ public final class T3CodeImporter: Sendable {
     private static func parseDate(_ value: DatabaseValue?) -> Date? {
         guard let value, !value.isNull else { return nil }
         if let str = String.fromDatabaseValue(value) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = iso.date(from: str) { return date }
-            iso.formatOptions = [.withInternetDateTime]
-            if let date = iso.date(from: str) { return date }
+            if let date = (try? Date(str, strategy: .iso8601.year().month().day().time(includingFractionalSeconds: true)))
+                ?? (try? Date(str, strategy: .iso8601)) { return date }
         }
         if let seconds = Double.fromDatabaseValue(value) {
             // Heuristic: milliseconds vs seconds since epoch.
