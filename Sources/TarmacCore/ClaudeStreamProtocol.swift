@@ -40,15 +40,18 @@ public struct ClaudeRateLimitSnapshot: Sendable, Equatable {
     public var fiveHourUtilization: Double?
     public var sevenDayUtilization: Double?
     public var resetsAt: Date?
+    public var sevenDayResetsAt: Date?
 
     public init(
         fiveHourUtilization: Double? = nil,
         sevenDayUtilization: Double? = nil,
-        resetsAt: Date? = nil
+        resetsAt: Date? = nil,
+        sevenDayResetsAt: Date? = nil
     ) {
         self.fiveHourUtilization = fiveHourUtilization
         self.sevenDayUtilization = sevenDayUtilization
         self.resetsAt = resetsAt
+        self.sevenDayResetsAt = sevenDayResetsAt
     }
 }
 
@@ -89,8 +92,11 @@ public struct ClaudeTurnResult: Sendable, Equatable {
 
 public enum ClaudeStreamEvent: Sendable, Equatable {
     case systemInit(sessionId: String, model: String?)
+    /// A new model request started; carries its prompt size, i.e. the current context.
+    case messageStart(contextTokens: Int)
     case textDelta(String)
     case controlRequest(ClaudeControlRequest)
+    case controlCancel(requestId: String)
     case rateLimit(ClaudeRateLimitSnapshot)
     case turnResult(ClaudeTurnResult)
     case unknown(type: String)
@@ -134,14 +140,8 @@ public enum ClaudeLaunchBuilder {
             env[k] = v
         }
 
-        if request.usesApiCreditOverflow {
-            if let key = overflowApiKey, !key.isEmpty {
-                env["ANTHROPIC_API_KEY"] = key
-            }
-        } else {
-            // Strictly strip ANTHROPIC_API_KEY so interactive sessions use Claude subscription OAuth.
-            env.removeValue(forKey: "ANTHROPIC_API_KEY")
-        }
+        // Without overflow, any inherited key must go so the CLI uses the Claude subscription.
+        env["ANTHROPIC_API_KEY"] = request.usesApiCreditOverflow ? overflowApiKey : nil
 
         if !request.effortLevel.isEmpty {
             env["CLAUDE_CODE_EFFORT_LEVEL"] = request.effortLevel
@@ -178,6 +178,17 @@ public enum ClaudeStreamParser {
             return .unknown(type: type)
 
         case "stream_event":
+            // Subagent output belongs to a tool call, not to this conversation.
+            if json["parent_tool_use_id"] is String { return .unknown(type: type) }
+            if let event = json["event"] as? [String: Any],
+               event["type"] as? String == "message_start",
+               let message = event["message"] as? [String: Any]
+            {
+                let usage = message["usage"] as? [String: Any]
+                let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .reduce(0) { $0 + (usage?[$1] as? Int ?? 0) }
+                return .messageStart(contextTokens: tokens)
+            }
             if let event = json["event"] as? [String: Any],
                let eventType = event["type"] as? String,
                eventType == "content_block_delta",
@@ -219,6 +230,10 @@ public enum ClaudeStreamParser {
                 )
             )
 
+        case "control_cancel_request":
+            guard let requestId = json["request_id"] as? String else { return .unknown(type: type) }
+            return .controlCancel(requestId: requestId)
+
         case "rate_limit_event":
             let snapshot = parseRateLimit(from: json)
             return .rateLimit(snapshot)
@@ -246,54 +261,26 @@ public enum ClaudeStreamParser {
     }
 
     private static func parseRateLimit(from json: [String: Any]) -> ClaudeRateLimitSnapshot {
-        var fiveHour: Double?
-        var sevenDay: Double?
-        var resetsAt: Date?
-
-        // Shape 1: rate_limit_info: { rateLimitType: "five_hour"|"seven_day", utilization: 0.42, resetsAt: ... }
-        if let info = json["rate_limit_info"] as? [String: Any] {
-            let kind = (info["rateLimitType"] as? String) ?? (info["rate_limit_type"] as? String) ?? ""
-            let util = extractUtilization(from: info)
-            if kind.contains("five") || kind.contains("5h") {
-                fiveHour = util
-            } else if kind.contains("seven") || kind.contains("7d") || kind.contains("week") {
-                sevenDay = util
-            }
-            resetsAt = extractDate(from: info["resetsAt"] ?? info["resets_at"])
+        var windows = (json["rate_limits"] as? [String: Any]) ?? json
+        // The CLI reports one window per event. Exact names only: `seven_day_opus` and similar
+        // are separate per-model limits, not the overall weekly one.
+        if let info = json["rate_limit_info"] as? [String: Any], let kind = info["rateLimitType"] as? String {
+            windows[kind] = info
         }
-
-        // Shape 2: rate_limits: { five_hour: { used_percentage / utilization, resets_at }, seven_day: { ... } }
-        let limits = (json["rate_limits"] as? [String: Any]) ?? json
-        if let fh = limits["five_hour"] as? [String: Any] {
-            fiveHour = fiveHour ?? extractUtilization(from: fh)
-            resetsAt = resetsAt ?? extractDate(from: fh["resetsAt"] ?? fh["resets_at"])
-        }
-        if let sd = limits["seven_day"] as? [String: Any] {
-            sevenDay = sevenDay ?? extractUtilization(from: sd)
-            resetsAt = resetsAt ?? extractDate(from: sd["resetsAt"] ?? sd["resets_at"])
-        }
-
+        let fiveHour = windows["five_hour"] as? [String: Any] ?? [:]
+        let sevenDay = windows["seven_day"] as? [String: Any] ?? [:]
         return ClaudeRateLimitSnapshot(
-            fiveHourUtilization: fiveHour,
-            sevenDayUtilization: sevenDay,
-            resetsAt: resetsAt
+            fiveHourUtilization: extractUtilization(from: fiveHour),
+            sevenDayUtilization: extractUtilization(from: sevenDay),
+            resetsAt: extractDate(from: fiveHour["resetsAt"] ?? fiveHour["resets_at"]),
+            sevenDayResetsAt: extractDate(from: sevenDay["resetsAt"] ?? sevenDay["resets_at"])
         )
     }
 
-    private static func extractUtilization(from dict: [String: Any]) -> Double? {
-        if let util = dict["utilization"] as? Double {
-            return util > 1.0 ? util / 100.0 : util
-        }
-        if let utilInt = dict["utilization"] as? Int {
-            return Double(utilInt) / 100.0
-        }
-        if let pct = dict["used_percentage"] as? Double {
-            return pct > 1.0 ? pct / 100.0 : pct
-        }
-        if let pctInt = dict["used_percentage"] as? Int {
-            return Double(pctInt) / 100.0
-        }
-        return nil
+    /// `utilization` is a 0-1 fraction and `used_percentage` is 0-100. The field name decides the
+    /// scale, because a value of 1 is valid on both.
+    private static func extractUtilization(from window: [String: Any]) -> Double? {
+        (window["utilization"] as? Double) ?? (window["used_percentage"] as? Double).map { $0 / 100 }
     }
 
     private static func extractDate(from raw: Any?) -> Date? {
@@ -342,9 +329,27 @@ public enum ClaudeStdinEncoder {
                 ]
             ]
         ]
-        var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        data.append(0x0A) // newline
-        return data
+        return try encodeLine(payload)
+    }
+
+    public static func encodeInterrupt(requestId: String) throws -> Data {
+        try encodeLine([
+            "type": "control_request",
+            "request_id": requestId,
+            "request": ["subtype": "interrupt"]
+        ])
+    }
+
+    /// Answers a control request Tarmac cannot serve, so the CLI does not wait forever.
+    public static func encodeControlError(requestId: String, message: String) throws -> Data {
+        try encodeLine([
+            "type": "control_response",
+            "response": ["subtype": "error", "request_id": requestId, "error": message]
+        ])
+    }
+
+    private static func encodeLine(_ payload: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) + [0x0A]
     }
 
     public static func encodeControlResponse(
@@ -370,8 +375,6 @@ public enum ClaudeStdinEncoder {
                 "response": innerResponse
             ]
         ]
-        var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        data.append(0x0A)
-        return data
+        return try encodeLine(payload)
     }
 }

@@ -45,6 +45,8 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var name: String
     public var rootPath: String
     public var defaultBranch: String
+    /// Scripts imported from T3 Code. The repo's own `t3.json` takes precedence.
+    public var scripts: [T3ProjectConfig.Script]?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -53,6 +55,7 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         name: String,
         rootPath: String,
         defaultBranch: String = "main",
+        scripts: [T3ProjectConfig.Script]? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -60,6 +63,7 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.name = name
         self.rootPath = rootPath
         self.defaultBranch = defaultBranch
+        self.scripts = scripts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -74,7 +78,6 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
     public var branchName: String
     public var path: String
     public var portBase: Int
-    public var activePgid: Int32?
     public var createdAt: Date
     public var settledAt: Date?
 
@@ -85,7 +88,6 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
         branchName: String,
         path: String,
         portBase: Int,
-        activePgid: Int32? = nil,
         createdAt: Date = Date(),
         settledAt: Date? = nil
     ) {
@@ -95,10 +97,19 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
         self.branchName = branchName
         self.path = path
         self.portBase = portBase
-        self.activePgid = activePgid
         self.createdAt = createdAt
         self.settledAt = settledAt
     }
+}
+
+/// A process group Tarmac started inside a worktree. `leaderStartedAt` guards against pid reuse.
+public struct ProcessGroupRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "process_groups"
+
+    public var pgid: Int32
+    public var worktreeId: String
+    public var leaderStartedAt: Double
+    public var command: String
 }
 
 public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
@@ -115,6 +126,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var status: SessionStatus
     public var attentionBucket: AttentionBucket
     public var usesApiCreditOverflow: Bool
+    /// Prompt size of the latest model request. 0 when unknown.
+    public var contextTokens: Int
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -130,6 +143,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         status: SessionStatus = .idle,
         attentionBucket: AttentionBucket = .done,
         usesApiCreditOverflow: Bool = false,
+        contextTokens: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -144,6 +158,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.status = status
         self.attentionBucket = attentionBucket
         self.usesApiCreditOverflow = usesApiCreditOverflow
+        self.contextTokens = contextTokens
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -231,7 +246,9 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
     public var provider: AgentProvider
     public var fiveHourUtilization: Double?
     public var sevenDayUtilization: Double?
+    /// Reset time of the five-hour window.
     public var resetsAt: Date?
+    public var sevenDayResetsAt: Date?
     public var capturedAt: Date
 
     public init(
@@ -240,6 +257,7 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
         fiveHourUtilization: Double? = nil,
         sevenDayUtilization: Double? = nil,
         resetsAt: Date? = nil,
+        sevenDayResetsAt: Date? = nil,
         capturedAt: Date = Date()
     ) {
         self.id = id
@@ -247,6 +265,7 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
         self.fiveHourUtilization = fiveHourUtilization
         self.sevenDayUtilization = sevenDayUtilization
         self.resetsAt = resetsAt
+        self.sevenDayResetsAt = sevenDayResetsAt
         self.capturedAt = capturedAt
     }
 }
