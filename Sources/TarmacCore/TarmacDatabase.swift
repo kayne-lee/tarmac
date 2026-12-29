@@ -1,6 +1,14 @@
 import Foundation
 import GRDB
 
+public enum TarmacDatabaseError: Error, LocalizedError, Sendable {
+    case noFreePortBlock
+
+    public var errorDescription: String? {
+        "All worktree port blocks are in use. Settle a worktree to free one."
+    }
+}
+
 public final class TarmacDatabase: Sendable {
     public let pool: DatabasePool
 
@@ -48,12 +56,16 @@ public final class TarmacDatabase: Sendable {
                     .references("projects", onDelete: .cascade)
                 t.column("slug", .text).notNull()
                 t.column("branchName", .text).notNull()
-                t.column("path", .text).notNull().unique()
-                t.column("portBase", .integer).notNull().unique()
-                t.column("activePgid", .integer)
+                t.column("path", .text).notNull()
+                t.column("portBase", .integer).notNull()
                 t.column("createdAt", .datetime).notNull()
                 t.column("settledAt", .datetime)
             }
+            // Settled worktrees release their path and port block for reuse.
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX idx_worktrees_active_path ON worktrees(path) WHERE settledAt IS NULL;
+                CREATE UNIQUE INDEX idx_worktrees_active_port ON worktrees(portBase) WHERE settledAt IS NULL;
+                """)
 
             try db.create(table: "sessions") { t in
                 t.primaryKey("id", .text)
@@ -114,6 +126,16 @@ public final class TarmacDatabase: Sendable {
             try db.create(index: "idx_quota_provider", on: "quota_snapshots", columns: ["provider", "capturedAt"])
         }
 
+        migrator.registerMigration("v2_process_groups") { db in
+            try db.create(table: "process_groups") { t in
+                t.primaryKey("pgid", .integer)
+                t.column("worktreeId", .text).notNull()
+                    .references("worktrees", onDelete: .cascade)
+                t.column("leaderStartedAt", .double).notNull()
+                t.column("command", .text).notNull()
+            }
+        }
+
         return migrator
     }
 
@@ -139,6 +161,12 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
+    public func deleteWorktree(id: String) throws {
+        _ = try pool.write { db in
+            try WorktreeRecord.deleteOne(db, key: id)
+        }
+    }
+
     public func fetchActiveWorktrees(projectId: String? = nil) throws -> [WorktreeRecord] {
         try pool.read { db in
             var query = WorktreeRecord.filter(Column("settledAt") == nil)
@@ -149,16 +177,45 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
-    public func nextAvailablePortBase(startPort: Int = 10_000, stride: Int = 10) throws -> Int {
+    /// Allocates a free port block and inserts the worktree in one transaction, so concurrent
+    /// callers can never be handed the same block.
+    @discardableResult
+    public func insertWorktree(allocatingPort makeRecord: (_ portBase: Int) -> WorktreeRecord) throws -> WorktreeRecord {
+        try pool.write { db in
+            let worktree = makeRecord(try Self.nextAvailablePortBase(db))
+            try worktree.insert(db)
+            return worktree
+        }
+    }
+
+    static func nextAvailablePortBase(_ db: Database) throws -> Int {
+        let usedPorts = try Set(
+            Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
+        )
+        guard let free = stride(from: 10_000, through: 65_520, by: 10).first(where: { !usedPorts.contains($0) }) else {
+            throw TarmacDatabaseError.noFreePortBlock
+        }
+        return free
+    }
+
+    // MARK: - Process Groups
+
+    public func recordProcessGroup(_ group: ProcessGroupRecord) throws {
+        try pool.write { db in
+            try group.save(db)
+        }
+    }
+
+    public func fetchProcessGroups(worktreeId: String? = nil) throws -> [ProcessGroupRecord] {
         try pool.read { db in
-            let usedPorts = Set(
-                try Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
-            )
-            var candidate = startPort
-            while usedPorts.contains(candidate) {
-                candidate += stride
-            }
-            return candidate
+            guard let worktreeId else { return try ProcessGroupRecord.fetchAll(db) }
+            return try ProcessGroupRecord.filter(Column("worktreeId") == worktreeId).fetchAll(db)
+        }
+    }
+
+    public func deleteProcessGroup(pgid: Int32) throws {
+        _ = try pool.write { db in
+            try ProcessGroupRecord.deleteOne(db, key: pgid)
         }
     }
 
