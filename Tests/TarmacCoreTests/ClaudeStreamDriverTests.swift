@@ -235,6 +235,34 @@ struct ClaudeStreamDriverTests {
         }
     }
 
+    @Test("Resuming bills only the new turn, and stopping a turn is not a failure", .timeLimit(.minutes(1)))
+    func resumesCost() async throws {
+        let script = #"""
+        while read -r line; do echo '{"type":"result","total_cost_usd":5,"is_error":true,"result":"x"}'; done
+        """#
+        try await withDriver(script) { driver, db, request in
+            func nextTurn(_ trigger: () async throws -> Void) async throws -> (cost: Double, failed: Bool) {
+                try await trigger()
+                let last = await events(driver) { if case .turnCompleted = $0 { true } else { false } }.last
+                guard case let .turnCompleted(_, cost, failed)? = last else { return (-1, false) }
+                return (cost, failed)
+            }
+            var resume = request
+            resume.nativeSessionId = "native-1"
+            for (known, expected) in [(nil, 0.0), (4.0, 1.0), (9.0, 5.0)] {
+                try db.updateSession(id: "s") { $0.nativeCostUsd = known }
+                try await driver.launch(resume)
+                let turn = try await nextTurn { try await driver.sendPrompt(sessionId: "s", prompt: "go") }
+                #expect(turn.cost == expected)
+                #expect(turn.failed)
+                #expect(try db.fetchSession(id: "s")?.nativeCostUsd == 5)
+                await driver.terminate(sessionId: "s")
+            }
+            try await driver.launch(resume)
+            #expect(try await !nextTurn { try await driver.interrupt(sessionId: "s") }.failed)
+        }
+    }
+
     @Test("A quiet session does not delay another one", .timeLimit(.minutes(1)))
     func readsSessionsIndependently() async throws {
         try await withDriver(#"[ "$TARMAC_QUIET" ] && sleep 5; echo '{"type":"result","result":"hi"}'; sleep 5"#) { driver, _, request in

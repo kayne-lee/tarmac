@@ -128,6 +128,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var usesApiCreditOverflow: Bool
     /// Prompt size of the latest model request. 0 when unknown.
     public var contextTokens: Int
+    /// The CLI's own running cost total, which it restores on resume. Nil when unknown.
+    public var nativeCostUsd: Double?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -144,6 +146,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         attentionBucket: AttentionBucket = .done,
         usesApiCreditOverflow: Bool = false,
         contextTokens: Int = 0,
+        nativeCostUsd: Double? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -159,6 +162,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.attentionBucket = attentionBucket
         self.usesApiCreditOverflow = usesApiCreditOverflow
         self.contextTokens = contextTokens
+        self.nativeCostUsd = nativeCostUsd
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
