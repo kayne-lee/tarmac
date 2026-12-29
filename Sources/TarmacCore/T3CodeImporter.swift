@@ -101,7 +101,9 @@ public final class T3CodeImporter: Sendable {
     private static func write(_ snapshot: SourceSnapshot, to db: Database, result: inout T3ImportResult) throws {
         var projectBySourceId: [String: ProjectRecord] = [:]
         for rawProject in snapshot.projects {
-            if let existing = try ProjectRecord.filter(Column("rootPath") == rawProject.rootPath).fetchOne(db) {
+            if let existing = try ProjectRecord
+                .filter(Column("rootPath") == rawProject.rootPath || Column("id") == rawProject.id)
+                .fetchOne(db) {
                 projectBySourceId[rawProject.id] = existing
                 continue
             }
@@ -118,11 +120,11 @@ public final class T3CodeImporter: Sendable {
             result.importedProjects.append(record)
         }
 
-        // Newest last, active after settled, so a reused path resolves to its live worktree.
+        // Active after settled, so a reused path resolves to its live worktree.
         let knownWorktrees = try WorktreeRecord
             .order(sql: "settledAt IS NULL, createdAt")
             .fetchAll(db)
-        var worktreeIdByPath = Dictionary(knownWorktrees.map { ($0.path, $0.id) }) { $1 }
+        var worktreeByPath = Dictionary(knownWorktrees.map { ($0.path, $0) }) { $1 }
         let pathsInUse = Set(snapshot.threads.filter { $0.settledAt == nil }.compactMap(\.worktreePath))
 
         for rawThread in snapshot.threads {
@@ -131,7 +133,8 @@ public final class T3CodeImporter: Sendable {
             else { continue }
 
             let sessionBinding = snapshot.sessionBindings[rawThread.id]
-            let rawProvider = sessionBinding?.provider ?? rawThread.providerHint ?? ""
+            // The thread knows its current provider. A binding may belong to an earlier one.
+            let rawProvider = rawThread.providerHint ?? sessionBinding?.provider ?? ""
             guard let provider = mapProvider(rawProvider) else {
                 if !rawProvider.isEmpty {
                     result.warnings.append(
@@ -143,13 +146,13 @@ public final class T3CodeImporter: Sendable {
 
             var worktreeId: String?
             if let path = rawThread.worktreePath, !path.isEmpty, path != project.rootPath {
-                if let existingId = worktreeIdByPath[path] {
-                    worktreeId = existingId
+                let isLive = pathsInUse.contains(path) && FileManager.default.fileExists(atPath: path)
+                if let existing = worktreeByPath[path], existing.settledAt == nil || !isLive {
+                    worktreeId = existing.id
                 } else {
                     let slugBase = rawThread.branch ?? URL(fileURLWithPath: path).lastPathComponent
                     let sanitized = WorktreeSandbox.sanitizeSlug(slugBase)
                     let slug = sanitized.isEmpty ? "imported-\(rawThread.id.prefix(8))" : sanitized
-                    let isLive = pathsInUse.contains(path) && FileManager.default.fileExists(atPath: path)
                     let worktree = WorktreeRecord(
                         projectId: project.id,
                         slug: slug,
@@ -160,7 +163,7 @@ public final class T3CodeImporter: Sendable {
                         settledAt: isLive ? nil : (rawThread.settledAt ?? rawThread.updatedAt)
                     )
                     try worktree.insert(db)
-                    worktreeIdByPath[path] = worktree.id
+                    worktreeByPath[path] = worktree
                     worktreeId = worktree.id
                     result.importedWorktrees.append(worktree)
                 }
@@ -178,7 +181,7 @@ public final class T3CodeImporter: Sendable {
                 title: rawThread.title,
                 provider: provider,
                 // Empty means "use the CLI's own default model".
-                model: sessionBinding?.model ?? rawThread.modelHint ?? "",
+                model: rawThread.modelHint ?? sessionBinding?.model ?? "",
                 effortLevel: rawThread.effortHint ?? "medium",
                 nativeSessionId: rawThread.nativeSessionId ?? sessionBinding?.nativeSessionId,
                 status: status,
