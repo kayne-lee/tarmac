@@ -130,8 +130,37 @@ struct WorktreeSandboxTests {
         #expect(throws: ProcessGroupError.self) { try sandbox.createWorktree(for: project, slug: "a") }
         #expect(try db.fetchActiveWorktrees().isEmpty)
 
+        // git reports failure here only after it created the worktree and branch.
+        let hook = repoDir.appendingPathComponent(".git/hooks/post-checkout")
+        try FileManager.default.createDirectory(at: hook.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 1\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        #expect(throws: WorktreeSandboxError.self) { try sandbox.createWorktree(for: project, slug: "a") }
+        try FileManager.default.removeItem(at: hook)
+
         try #"{"scripts":[]}"#.write(to: config, atomically: true, encoding: .utf8)
-        #expect(try sandbox.createWorktree(for: project, slug: "a").worktree.portBase == 10_000)
+        let worktree = try sandbox.createWorktree(for: project, slug: "a").worktree
+        #expect(worktree.portBase == 10_000)
+
+        // A broken settle script stops a normal settle but not a forced one.
+        try #"{"scripts":[{"name":"x","command":"exit 3","runOnSettle":true,"async":true}]}"#
+            .write(to: config, atomically: true, encoding: .utf8)
+        #expect(throws: ProcessGroupError.self) { try sandbox.settleAndRemoveWorktree(worktree, project: project) }
+        try sandbox.settleAndRemoveWorktree(worktree, project: project, force: true)
+        #expect(try db.fetchActiveWorktrees().isEmpty)
+    }
+
+    @Test("Children started from a dispatch thread still stop on SIGTERM")
+    func terminatesPromptlyOffMainThread() async throws {
+        let seconds = try await Task.detached {
+            let pid = try ProcessGroupReaper.spawnIsolatedProcessGroup(
+                executable: "/bin/sleep", arguments: ["30"], workingDirectory: "/tmp"
+            )
+            let start = Date()
+            ProcessGroupReaper.terminateProcessGroup(pgid: pid)
+            return Date().timeIntervalSince(start)
+        }.value
+        #expect(seconds < 1)
     }
 
     @Test("A cloned virtualenv points at the worktree, not the main checkout")
@@ -172,6 +201,13 @@ struct WorktreeSandboxTests {
         let start = Date()
         #expect(try sh("sleep 5 & echo ok").stdout == "ok\n")
         #expect(throws: ProcessGroupError.self) { try sh("sleep 5", timeout: 0.2) }
+
+        let left = try ProcessGroupReaper.runCommand(
+            executable: "/bin/sh", arguments: ["-c", "sleep 30 & echo $!"],
+            workingDirectory: "/tmp", stopsBackgroundChildren: true
+        )
+        let child = try #require(pid_t(left.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(child, 0) == -1)
         #expect(Date().timeIntervalSince(start) < 4)
     }
 

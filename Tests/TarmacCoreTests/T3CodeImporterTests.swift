@@ -259,6 +259,28 @@ struct T3CodeImporterTests {
         let second = try importer.importFromT3(sourceDatabasePath: sourcePath)
         #expect(second.importedSessions.isEmpty && second.importedWorktrees.isEmpty && second.importedProjects.isEmpty)
         #expect(try db.fetchAttentionInboxSessions().contains { $0.title == "Renamed in Tarmac" })
+
+        // Settled in Tarmac, then T3 moves the project, switches provider and reuses the path.
+        var settled = try #require(try db.fetchActiveWorktrees().first)
+        settled.settledAt = Date()
+        try db.upsertWorktree(settled)
+        try source.write { db in
+            try db.execute(sql: "UPDATE projection_projects SET workspace_root = '/tmp/moved'")
+            try db.execute(
+                sql: """
+                    INSERT INTO orchestration_v2_projection_threads VALUES
+                    ('new', 'p1', 'new', 'codex', NULL, '2026-12-29T08:00:00Z', '2026-12-29T09:00:00Z', NULL, NULL, ?)
+                    """,
+                arguments: [payload(worktree, settled: false)]
+            )
+            try db.execute(sql: """
+                INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('x', 'new', 'claudeAgent', 'stopped', 'old')
+                """)
+        }
+        let third = try importer.importFromT3(sourceDatabasePath: sourcePath)
+        let added = try #require(third.importedSessions.first)
+        #expect(added.provider == .codex)
+        #expect(try db.fetchActiveWorktrees().map(\.id) == [added.worktreeId])
     }
 
     @Test("Handles minimal or drifted T3 schemas gracefully via dynamic PRAGMA table_info")
