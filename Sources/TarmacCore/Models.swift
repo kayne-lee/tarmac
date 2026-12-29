@@ -45,6 +45,8 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var name: String
     public var rootPath: String
     public var defaultBranch: String
+    /// Scripts imported from T3 Code. The repo's own `t3.json` takes precedence.
+    public var scripts: [T3ProjectConfig.Script]?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -53,6 +55,7 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         name: String,
         rootPath: String,
         defaultBranch: String = "main",
+        scripts: [T3ProjectConfig.Script]? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -60,6 +63,7 @@ public struct ProjectRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.name = name
         self.rootPath = rootPath
         self.defaultBranch = defaultBranch
+        self.scripts = scripts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

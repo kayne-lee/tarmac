@@ -136,6 +136,12 @@ public final class TarmacDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v3_project_scripts") { db in
+            try db.alter(table: "projects") { t in
+                t.add(column: "scripts", .jsonText)
+            }
+        }
+
         return migrator
     }
 

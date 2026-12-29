@@ -173,7 +173,6 @@ struct T3CodeImporterTests {
         #expect(result.importedProjects.count == 1)
         #expect(result.importedWorktrees.count == 1)
         #expect(result.importedSessions.count == 2)
-        #expect(result.importedScriptsByProjectId["proj-1"]?.count == 2)
 
         let claudeSession = try #require(result.importedSessions.first { $0.id == "thr-claude" })
         #expect(claudeSession.provider == .claude)
@@ -187,6 +186,79 @@ struct T3CodeImporterTests {
         #expect(codexSession.nativeSessionId == "codex-thr-999")
         #expect(codexSession.attentionBucket == .readyToReview)
         #expect(codexSession.worktreeId == nil)
+    }
+
+    @Test("Reads the current T3 schema, survives settled worktrees and never overwrites local edits")
+    func importsCurrentSchemaIdempotently() throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tarmac-t3-v2-\(UUID().uuidString)")
+        let worktree = rootDir.appendingPathComponent("wt").path
+        try FileManager.default.createDirectory(atPath: worktree, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let sourcePath = rootDir.appendingPathComponent("statev2.sqlite").path
+        // A pool keeps the source in WAL mode with a live writer, like a running T3 Code.
+        let source = try DatabasePool(path: sourcePath)
+        func payload(_ worktree: String, settled: Bool) -> String {
+            """
+            {"branch":"feat/x","worktreePath":"\(worktree)","settledAt":\(settled ? "\"2026-12-29T10:00:00.000Z\"" : "null"),
+             "modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5","options":[{"id":"effort","value":"high"}]}}
+            """
+        }
+        try source.write { db in
+            try db.execute(sql: """
+                CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, scripts_json TEXT);
+                CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT);
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT, project_id TEXT, title TEXT, default_provider TEXT, active_provider_thread_id TEXT,
+                    created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_provider_sessions (
+                    provider_session_id TEXT, thread_id TEXT, provider TEXT, status TEXT, model TEXT);
+                """)
+            try db.execute(
+                sql: "INSERT INTO projection_projects VALUES ('p1', 'Demo', ?, ?)",
+                arguments: ["/tmp/demo-\(UUID())", #"[{"name":"setup","command":"npm ci","runOnWorktreeCreate":true}]"#]
+            )
+            for (id, path, settled) in [("old", "/nonexistent/wt", true), ("live", worktree, false), ("shared", worktree, true)] {
+                try db.execute(
+                    sql: """
+                        INSERT INTO orchestration_v2_projection_threads VALUES
+                        (?, 'p1', ?, 'claudeAgent', ?, '2026-12-29T08:00:00.000Z', '2026-12-29T09:00:00.000Z', NULL, NULL, ?)
+                        """,
+                    arguments: [id, id, "provider-thread:\(id)", payload(path, settled: settled)]
+                )
+                try db.execute(
+                    sql: "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+                    arguments: ["provider-thread:\(id)", #"{"nativeThreadRef":{"nativeId":"native-\#(id)"}}"#]
+                )
+                try db.execute(
+                    sql: "INSERT INTO orchestration_v2_projection_provider_sessions VALUES (?, ?, 'claudeAgent', 'ready', NULL)",
+                    arguments: ["provider-session:\(id)", id]
+                )
+            }
+        }
+
+        let db = try TarmacDatabase(path: rootDir.appendingPathComponent("tarmac.sqlite").path)
+        let importer = T3CodeImporter(database: db)
+        let first = try importer.importFromT3(sourceDatabasePath: sourcePath)
+        #expect(first.importedSessions.count == 3)
+        #expect(first.importedWorktrees.count == 2)
+        #expect(try db.fetchActiveWorktrees().map(\.path) == [worktree])
+        #expect(try db.fetchProjects().first?.scripts?.first?.command == "npm ci")
+
+        var live = try #require(first.importedSessions.first { $0.id == "live" })
+        #expect(live.nativeSessionId == "native-live")
+        #expect(live.model == "claude-opus-5-5")
+        #expect(live.effortLevel == "high")
+        #expect(live.attentionBucket == .readyToReview)
+        #expect(first.importedSessions.first { $0.id == "old" }?.status == .settled)
+
+        live.title = "Renamed in Tarmac"
+        try db.upsertSession(live)
+        let second = try importer.importFromT3(sourceDatabasePath: sourcePath)
+        #expect(second.importedSessions.isEmpty && second.importedWorktrees.isEmpty && second.importedProjects.isEmpty)
+        #expect(try db.fetchAttentionInboxSessions().contains { $0.title == "Renamed in Tarmac" })
     }
 
     @Test("Handles minimal or drifted T3 schemas gracefully via dynamic PRAGMA table_info")
@@ -232,6 +304,7 @@ struct T3CodeImporterTests {
         #expect(result.importedProjects.count == 1)
         #expect(result.importedProjects.first?.name == "minimal-repo")
         #expect(result.importedSessions.count == 1)
-        #expect(result.importedSessions.first?.nativeSessionId == "sess-123")
+        // T3's internal provider-thread id is not something a CLI can resume.
+        #expect(result.importedSessions.first?.nativeSessionId == nil)
     }
 }
