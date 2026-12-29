@@ -29,9 +29,11 @@ public actor ClaudeStreamDriver {
     private struct ActiveProcess {
         let process: StdioProcess
         var toolInputsByRequestId: [String: String] = [:]
-        /// `total_cost_usd` counts up over the whole process.
-        var reportedCostUsd = 0.0
+        /// `total_cost_usd` counts up over the whole session, also across `--resume`.
+        /// Nil when resuming a session whose total Tarmac never saw.
+        var reportedCostUsd: Double?
         var turnText = ""
+        var isInterrupted = false
     }
 
     private let database: TarmacDatabase?
@@ -63,8 +65,10 @@ public actor ClaudeStreamDriver {
             // Never fall back to the subscription: the user asked for this run to be billed elsewhere.
             guard overflowKey?.isEmpty == false else { throw ClaudeDriverError.missingConsoleApiKey }
         }
-        let contextTokens = try database?.fetchSession(id: sessionId)?.contextTokens ?? 0
-        let isUnknownContext = request.nativeSessionId != nil && contextTokens == 0
+        let session = try database?.fetchSession(id: sessionId)
+        let contextTokens = session?.contextTokens ?? 0
+        let isResuming = request.nativeSessionId?.isEmpty == false
+        let isUnknownContext = isResuming && contextTokens == 0
 
         let process: StdioProcess
         do {
@@ -82,7 +86,7 @@ public actor ClaudeStreamDriver {
         } catch {
             throw ClaudeDriverError.processStartFailed(error.localizedDescription)
         }
-        active[sessionId] = ActiveProcess(process: process)
+        active[sessionId] = ActiveProcess(process: process, reportedCostUsd: isResuming ? session?.nativeCostUsd : 0)
 
         Task { [weak self] in
             for await line in process.lines {
@@ -99,6 +103,7 @@ public actor ClaudeStreamDriver {
 
     public func sendPrompt(sessionId: String, prompt: String) throws {
         try write(ClaudeStdinEncoder.encodeUserPrompt(prompt), to: sessionId)
+        active[sessionId]?.isInterrupted = false
     }
 
     public func resolveApproval(sessionId: String, requestId: String, allow: Bool) throws {
@@ -116,6 +121,7 @@ public actor ClaudeStreamDriver {
     public func interrupt(sessionId: String) throws {
         interruptCount += 1
         try write(ClaudeStdinEncoder.encodeInterrupt(requestId: "tarmac-interrupt-\(interruptCount)"), to: sessionId)
+        active[sessionId]?.isInterrupted = true
     }
 
     /// Ends the process on purpose, so no `sessionExited` event follows.
@@ -206,9 +212,14 @@ public actor ClaudeStreamDriver {
 
         case let .turnResult(result):
             let entry = active[sessionId]
-            let costUsd = max(0, result.costUsd - (entry?.reportedCostUsd ?? 0))
+            // An unknown starting total would bill this turn for the whole session, so count 0 once.
+            let previous = entry?.reportedCostUsd ?? result.costUsd
+            // A lower total means the CLI started counting again.
+            let costUsd = result.costUsd < previous ? result.costUsd : result.costUsd - previous
             active[sessionId]?.reportedCostUsd = result.costUsd
             active[sessionId]?.turnText = ""
+            active[sessionId]?.isInterrupted = false
+            try? database?.updateSession(id: sessionId) { $0.nativeCostUsd = result.costUsd }
 
             let text = entry?.turnText.isEmpty == false ? entry!.turnText : result.resultText
             if !text.isEmpty || result.outputTokens > 0 {
@@ -223,7 +234,7 @@ public actor ClaudeStreamDriver {
                     costUsd: costUsd
                 ))
             }
-            eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: costUsd, failed: result.isError))
+            eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: costUsd, failed: result.isError && entry?.isInterrupted != true))
 
         case .unknown:
             break
