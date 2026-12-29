@@ -4,311 +4,174 @@ import SwiftUI
 import TarmacCore
 
 /// Stable per-pane `NSViewController` registry so reparenting inside recursive `NSSplitView`
-/// hierarchies never destroys live `GhosttyKit` Metal surfaces or drops keyboard focus.
+/// hierarchies never destroys live `GhosttyKit` Metal surfaces.
 @MainActor
 final class PaneViewControllerRegistry {
-    private var controllers: [UUID: PaneHostViewController] = [:]
+    private var controllers: [UUID: NSViewController] = [:]
 
-    func controller(
-        for pane: PaneLeaf,
-        store: TarmacWorkspaceStore,
-        isFocused: Bool,
-        onFocus: @escaping (UUID) -> Void,
-        onToggleTerminal: @escaping (UUID, PaneDisplayMode) -> Void,
-        onClose: @escaping (UUID) -> Void
-    ) -> PaneHostViewController {
-        let controller: PaneHostViewController
-        if let existing = controllers[pane.id] {
-            controller = existing
-        } else {
-            controller = PaneHostViewController(paneId: pane.id)
-            controllers[pane.id] = controller
-        }
+    func view(for paneId: UUID, splitState: WindowSplitState) -> NSView {
+        if let existing = controllers[paneId] { return existing.view }
+        let hosting = NSHostingController(rootView: PaneView(paneId: paneId, splitState: splitState))
+        hosting.sizingOptions = []
+        controllers[paneId] = hosting
+        return hosting.view
+    }
 
-        controller.update(
-            pane: pane,
-            store: store,
-            isFocused: isFocused,
-            onFocus: onFocus,
-            onToggleTerminal: onToggleTerminal,
-            onClose: onClose
-        )
-        return controller
+    func paneId(containing view: NSView) -> UUID? {
+        controllers.first { view.isDescendant(of: $0.value.view) }?.key
     }
 
     func prune(keeping activeIds: Set<UUID>) {
         for (id, controller) in controllers where !activeIds.contains(id) {
-            controller.teardown()
-            controllers.removeValue(forKey: id)
+            controller.view.removeFromSuperview()
+            controllers[id] = nil
         }
     }
 }
 
+/// A live terminal of one pane. It keeps running while the pane shows something else.
 @MainActor
-final class PaneHostViewController: NSViewController {
-    let paneId: UUID
-    private let terminalState = TerminalViewState()
-    private var hostingView: NSHostingView<PaneSurfaceHostView>?
-    private var lastTerminalConfigKey: String?
+struct PaneTerminal: Identifiable {
+    let id = UUID()
+    let sessionId: String?
+    let mode: PaneDisplayMode
+    let state: TerminalViewState
 
-    init(paneId: UUID) {
-        self.paneId = paneId
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override func loadView() {
-        let container = NSView()
-        container.wantsLayer = true
-        self.view = container
-    }
-
-    func update(
-        pane: PaneLeaf,
-        store: TarmacWorkspaceStore,
-        isFocused: Bool,
-        onFocus: @escaping (UUID) -> Void,
-        onToggleTerminal: @escaping (UUID, PaneDisplayMode) -> Void,
-        onClose: @escaping (UUID) -> Void
-    ) {
-        let session = pane.sessionId.flatMap { store.snapshot.session(withId: $0) }
-        let worktree = session.flatMap { store.worktree(for: $0) }
-        let workingDirectory = worktree?.path
-            ?? session.flatMap { store.projectRoot(for: $0.projectId) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.path
-
-        var envVars: [String: String] = ["TARMAC_PANE_ID": pane.id.uuidString]
-        if let worktree {
-            for (k, v) in WorktreeSandbox.environmentForWorktree(portBase: worktree.portBase, slug: worktree.slug) {
-                envVars[k] = v
-            }
-        }
-
-        let command: String?
-        switch pane.mode {
-        case .chat, .terminalShell:
-            command = nil
-        case .terminalResume:
-            command = session.map { SplitLayoutEngine.resumeCommand(for: $0) }
-        }
-
-        let configKey = "\(workingDirectory)|\(command ?? "")|\(envVars["PORT_BASE"] ?? "")"
-        if lastTerminalConfigKey != configKey {
-            lastTerminalConfigKey = configKey
-            terminalState.configuration = TerminalSurfaceOptions(
-                backend: .exec,
-                workingDirectory: workingDirectory,
-                envVars: envVars,
-                command: command,
-                waitAfterCommand: command != nil
-            )
-        }
-
-        // Pause Ghostty display link when pane is in structured chat mode, preserving scrollback.
-        terminalState.isSurfaceVisible = (pane.mode != .chat)
-        if pane.mode != .chat && isFocused {
-            terminalState.requestFocus()
-        }
-
-        let rootView = PaneSurfaceHostView(
-            pane: pane,
-            session: session,
-            worktree: worktree,
-            pendingApprovals: session.flatMap { store.snapshot.pendingApprovalsBySessionId[$0.id] } ?? [],
-            terminalState: terminalState,
-            isFocused: isFocused,
-            onFocus: { onFocus(pane.id) },
-            onToggleTerminal: { mode in onToggleTerminal(pane.id, mode) },
-            onClose: { onClose(pane.id) },
-            onResolveApproval: { approval, allow in
-                store.resolveApproval(approval, allow: allow)
-            }
-        )
-
-        if let hostingView {
-            hostingView.rootView = rootView
-        } else {
-            let hosting = NSHostingView(rootView: rootView)
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(hosting)
-            NSLayoutConstraint.activate([
-                hosting.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                hosting.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                hosting.topAnchor.constraint(equalTo: view.topAnchor),
-                hosting.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-            ])
-            self.hostingView = hosting
-        }
-    }
-
-    func teardown() {
-        terminalState.isSurfaceVisible = false
-        hostingView?.removeFromSuperview()
-        hostingView = nil
+    init(sessionId: String?, mode: PaneDisplayMode, options: TerminalSurfaceOptions) {
+        self.sessionId = sessionId
+        self.mode = mode
+        state = TerminalViewState()
+        state.configuration = options
+        state.makePlatformView = { MenuFirstTerminalView(frame: .zero) }
     }
 }
 
-struct PaneSurfaceHostView: View {
-    let pane: PaneLeaf
-    let session: SessionRecord?
-    let worktree: WorktreeRecord?
-    let pendingApprovals: [PendingApprovalRecord]
-    let terminalState: TerminalViewState
-    let isFocused: Bool
-    let onFocus: () -> Void
-    let onToggleTerminal: (PaneDisplayMode) -> Void
-    let onClose: () -> Void
-    let onResolveApproval: (PendingApprovalRecord, Bool) -> Void
+/// Ghostty binds ⌘N, ⌘T, ⌘D and more itself, and views see keys before the menu does.
+private final class MenuFirstTerminalView: TerminalView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+struct PaneView: View {
+    let paneId: UUID
+    let splitState: WindowSplitState
+
+    private var store: TarmacWorkspaceStore { splitState.store }
 
     var body: some View {
-        GeometryReader { proxy in
-            let diffStyle = SplitLayoutGuardrails.diffLayoutStyle(forPaneWidth: proxy.size.width)
+        if let pane = splitState.rootNode.leaf(withId: paneId) {
+            let session = pane.sessionId.flatMap { store.snapshot.session(withId: $0) }
             VStack(spacing: 0) {
-                paneHeader(diffStyle: diffStyle, width: proxy.size.width)
+                header(pane, session)
                 Divider()
-
-                ZStack {
-                    // Structured chat & inline approvals layer
-                    SessionPaneChatView(
-                        session: session,
-                        pendingApprovals: pendingApprovals,
-                        diffStyle: diffStyle,
-                        onResolveApproval: onResolveApproval
-                    )
-                    .opacity(pane.mode == .chat ? 1 : 0)
-                    .allowsHitTesting(pane.mode == .chat)
-
-                    // Live GhosttyKit (libghostty) layer kept alive across mode flips
-                    if pane.mode != .chat {
-                        TerminalSurfaceView(context: terminalState)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
+                content(pane, session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .overlay(
+            .overlay {
                 Rectangle()
-                    .strokeBorder(
-                        isFocused ? Color.accentColor.opacity(0.65) : Color.clear,
-                        lineWidth: 2
-                    )
+                    .strokeBorder(Color.accentColor.opacity(splitState.showsFocus(on: paneId) ? 0.65 : 0), lineWidth: 2)
                     .allowsHitTesting(false)
-            )
+            }
             .contentShape(Rectangle())
-            .onTapGesture {
-                onFocus()
+            .onTapGesture { splitState.focusedPaneId = paneId }
+            .onChange(of: session?.status == .settled) { _, isSettled in
+                if isSettled { splitState.closeTerminals(paneId: paneId, sessionId: pane.sessionId) }
             }
         }
     }
 
-    @ViewBuilder
-    private func paneHeader(diffStyle: DiffLayoutStyle, width: CGFloat) -> some View {
-        HStack(spacing: 8) {
-            Text(session?.title ?? "Empty Pane")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
+    private func content(_ pane: PaneLeaf, _ session: SessionRecord?) -> some View {
+        ZStack {
+            Group {
+                if let session {
+                    SessionView(store: store, session: session, hasFocus: pane.mode == .chat && splitState.focusedPaneId == paneId)
+                } else {
+                    placeholder
+                }
+            }
+            .opacity(pane.mode == .chat ? 1 : 0)
+            .allowsHitTesting(pane.mode == .chat)
+            .accessibilityHidden(pane.mode != .chat)
 
-            if let worktree {
-                Text("PORT \(worktree.portBase)")
-                    .font(.caption2.monospaced())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
+            if pane.mode == .diff, let session {
+                DiffView(store: store, session: session)
             }
 
-            Text(diffStyle == .unified ? "Unified Diff (<600pt)" : "Side-by-Side Diff")
-                .font(.caption2.monospaced())
+            ForEach(splitState.terminals[paneId] ?? []) { terminal in
+                let isShown = pane.mode == terminal.mode && pane.sessionId == terminal.sessionId
+                TerminalSurfaceView(context: terminal.state)
+                    .opacity(isShown ? 1 : 0)
+                    .allowsHitTesting(isShown)
+                    .accessibilityHidden(!isShown)
+                    .onChange(of: isShown, initial: true) { terminal.state.isSurfaceVisible = isShown }
+                    // Also runs when a split puts the pane back into the window.
+                    .onChange(of: isShown && splitState.focusedPaneId == paneId, initial: true) { _, hasFocus in
+                        if hasFocus { terminal.state.requestFocus() }
+                    }
+            }
+        }
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "airplane.departure")
+                .font(.system(size: 40))
                 .foregroundStyle(.secondary)
+            Text("Select a session, or start a new one")
+                .foregroundStyle(.secondary)
+            Button("New Session ⇧⌘N") { splitState.isCreatingSession = true }
+        }
+    }
 
-            Spacer()
-
-            Button(pane.mode == .terminalShell ? "Chat" : "Shell ⌘T") {
-                onToggleTerminal(pane.mode == .terminalShell ? .chat : .terminalShell)
+    private func header(_ pane: PaneLeaf, _ session: SessionRecord?) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session?.title ?? "Empty Pane").font(.callout.weight(.semibold))
+                if let session {
+                    Text([
+                        session.provider.rawValue,
+                        session.model.isEmpty ? "default model" : session.model,
+                        "effort: \(session.effortLevel)"
+                    ].joined(separator: " • "))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .lineLimit(1)
+            Spacer(minLength: 4)
 
             if session != nil {
-                Button("Resume ⌘⇧T") {
-                    onToggleTerminal(pane.mode == .terminalResume ? .chat : .terminalResume)
+                modeButton("Changes", "⇧⌘E", isOn: pane.mode == .diff) { splitState.toggleDiff(paneId) }
+            }
+            modeButton("Shell", "⌘T", isOn: pane.mode == .terminalShell) { splitState.toggleShell(paneId) }
+            if let session {
+                modeButton(pane.mode == .terminalResume ? "End CLI" : "CLI", "⇧⌘T", isOn: pane.mode == .terminalResume) {
+                    splitState.toggleResume(paneId)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                if session.status != .settled {
+                    Button("Settle") { store.settle(session) }
+                        .help("End the agent, remove its worktree and move the session to Done. The branch is kept.")
+                }
             }
-
-            Button {
-                onClose()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
+            if splitState.rootNode.allLeaves.count > 1 {
+                Button { splitState.closePane(paneId) } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .help("Close Pane")
+                    .accessibilityLabel("Close Pane")
             }
-            .buttonStyle(.borderless)
-            .help("Close Pane")
         }
+        .controlSize(.small)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.bar)
     }
-}
 
-struct SessionPaneChatView: View {
-    let session: SessionRecord?
-    let pendingApprovals: [PendingApprovalRecord]
-    let diffStyle: DiffLayoutStyle
-    let onResolveApproval: (PendingApprovalRecord, Bool) -> Void
-
-    var body: some View {
-        if let session {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(session.title)
-                            .font(.title3.bold())
-                        Text("\(session.provider.rawValue) • \(session.model) • effort: \(session.effortLevel)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(session.attentionBucket.rawValue)
-                        .font(.caption.monospaced())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.quaternary, in: Capsule())
-                }
-
-                if !pendingApprovals.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Pending Approvals")
-                            .font(.headline)
-                        ForEach(pendingApprovals, id: \.id) { approval in
-                            InlineApprovalCard(approval: approval) { allow in
-                                onResolveApproval(approval, allow)
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-                Text("Diff layout mode: \(diffStyle.rawValue) • Press ⌘T for worktree Ghostty shell or ⌘⇧T for --resume handoff.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            VStack(spacing: 10) {
-                Image(systemName: "airplane.departure")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.secondary)
-                Text("Select a session from the Attention Inbox or press ⌘T for a Ghostty shell")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+    private func modeButton(_ title: String, _ shortcut: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .help("\(title) \(shortcut)")
+            .tint(isOn ? .accentColor : nil)
+            .buttonStyle(.bordered)
     }
 }

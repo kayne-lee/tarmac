@@ -4,6 +4,8 @@ public enum ClaudeDriverError: Error, LocalizedError, Sendable {
     case sessionNotFound(String)
     case processStartFailed(String)
     case stdinWriteFailed(String)
+    case alreadyRunning(String)
+    case missingConsoleApiKey
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +15,10 @@ public enum ClaudeDriverError: Error, LocalizedError, Sendable {
             return "Failed to launch claude CLI: \(reason)"
         case let .stdinWriteFailed(reason):
             return "Failed to write to claude stdin: \(reason)"
+        case let .alreadyRunning(id):
+            return "Claude session '\(id)' is already running"
+        case .missingConsoleApiKey:
+            return "Credit overflow needs a Console API key in the Keychain"
         }
     }
 }
@@ -21,147 +27,109 @@ public enum ClaudeDriverError: Error, LocalizedError, Sendable {
 /// with inline `control_request` / `control_response` permissions and live `rate_limit_event` telemetry.
 public actor ClaudeStreamDriver {
     private struct ActiveProcess {
-        let process: Process
-        let stdinHandle: FileHandle
-        let readerTask: Task<Void, Never>
-        var nativeSessionId: String?
-        var latestContextTokens: Int
-        var pendingInputsByRequestId: [String: String]
+        let process: StdioProcess
+        var toolInputsByRequestId: [String: String] = [:]
+        /// `total_cost_usd` counts up over the whole session, also across `--resume`.
+        /// Nil when resuming a session whose total Tarmac never saw.
+        var reportedCostUsd: Double?
+        var turnText = ""
+        var isInterrupted = false
     }
 
     private let database: TarmacDatabase?
     private let claudeExecutable: String
-    private let overflowApiKeyProvider: (@Sendable () -> String?)?
+    private let overflowApiKeyProvider: @Sendable () -> String?
     private var active: [String: ActiveProcess] = [:]
+    private var interruptCount = 0
     private let eventContinuation: AsyncStream<AgentSessionEvent>.Continuation
     public nonisolated let eventStream: AsyncStream<AgentSessionEvent>
 
     public init(
         database: TarmacDatabase? = nil,
-        claudeExecutable: String = "/usr/bin/env",
-        overflowApiKeyProvider: (@Sendable () -> String?)? = nil
+        claudeExecutable: String = "claude",
+        overflowApiKeyProvider: @escaping @Sendable () -> String? = { ConsoleKeychain.apiKey() }
     ) {
         self.database = database
         self.claudeExecutable = claudeExecutable
         self.overflowApiKeyProvider = overflowApiKeyProvider
-        var continuation: AsyncStream<AgentSessionEvent>.Continuation!
-        self.eventStream = AsyncStream { continuation = $0 }
-        self.eventContinuation = continuation
+        (eventStream, eventContinuation) = AsyncStream.makeStream()
     }
 
-    public func launch(_ request: LaunchSessionRequest, currentContextTokens: Int = 0) throws {
-        let process = Process()
-        let cliArgs = ClaudeLaunchBuilder.arguments(for: request)
-        if claudeExecutable == "/usr/bin/env" {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = ["claude"] + cliArgs
-        } else {
-            process.executableURL = URL(fileURLWithPath: claudeExecutable)
-            process.arguments = cliArgs
+    public func launch(_ request: LaunchSessionRequest) throws {
+        let sessionId = request.sessionId
+        guard active[sessionId] == nil else { throw ClaudeDriverError.alreadyRunning(sessionId) }
+
+        var overflowKey: String?
+        if request.usesApiCreditOverflow {
+            overflowKey = overflowApiKeyProvider()
+            // Never fall back to the subscription: the user asked for this run to be billed elsewhere.
+            guard overflowKey?.isEmpty == false else { throw ClaudeDriverError.missingConsoleApiKey }
         }
+        let session = try database?.fetchSession(id: sessionId)
+        let contextTokens = session?.contextTokens ?? 0
+        let isResuming = request.nativeSessionId?.isEmpty == false
+        let isUnknownContext = isResuming && contextTokens == 0
 
-        process.currentDirectoryURL = URL(fileURLWithPath: request.workingDirectory)
-        let overflowKey = request.usesApiCreditOverflow ? overflowApiKeyProvider?() : nil
-        process.environment = ClaudeLaunchBuilder.environment(
-            request: request,
-            overflowApiKey: overflowKey,
-            currentContextTokens: currentContextTokens
-        )
-
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardInput = stdinPipe
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
+        let process: StdioProcess
         do {
-            try process.run()
+            process = try StdioProcess(
+                tool: claudeExecutable,
+                arguments: ClaudeLaunchBuilder.arguments(for: request),
+                workingDirectory: request.workingDirectory,
+                environment: ClaudeLaunchBuilder.environment(
+                    request: request,
+                    overflowApiKey: overflowKey,
+                    enableHaikuSubagents: !isUnknownContext,
+                    currentContextTokens: contextTokens
+                )
+            )
         } catch {
             throw ClaudeDriverError.processStartFailed(error.localizedDescription)
         }
+        active[sessionId] = ActiveProcess(process: process, reportedCostUsd: isResuming ? session?.nativeCostUsd : 0)
 
-        let sessionId = request.sessionId
-        let stdoutHandle = stdoutPipe.fileHandleForReading
-
-        let readerTask = Task { [weak self] in
-            do {
-                for try await line in stdoutHandle.bytes.lines {
-                    guard let self else { break }
-                    await self.handleStdoutLine(sessionId: sessionId, line: line)
-                }
-            } catch {
-                // Pipe closed on exit
+        Task { [weak self] in
+            for await line in process.lines {
+                await self?.handleStdoutLine(sessionId: sessionId, process: process, line: line)
             }
-            process.waitUntilExit()
-            if let self {
-                await self.handleExit(sessionId: sessionId, exitCode: process.terminationStatus)
-            }
+            let exitCode = await process.waitForExit()
+            await self?.handleExit(sessionId: sessionId, process: process, exitCode: exitCode)
         }
+    }
 
-        active[sessionId] = ActiveProcess(
-            process: process,
-            stdinHandle: stdinPipe.fileHandleForWriting,
-            readerTask: readerTask,
-            nativeSessionId: request.nativeSessionId,
-            latestContextTokens: currentContextTokens,
-            pendingInputsByRequestId: [:]
-        )
+    public func isActive(sessionId: String) -> Bool {
+        active[sessionId] != nil
     }
 
     public func sendPrompt(sessionId: String, prompt: String) throws {
-        guard let entry = active[sessionId] else {
-            throw ClaudeDriverError.sessionNotFound(sessionId)
-        }
-        let data = try ClaudeStdinEncoder.encodeUserPrompt(prompt)
-        do {
-            try entry.stdinHandle.write(contentsOf: data)
-        } catch {
-            throw ClaudeDriverError.stdinWriteFailed(error.localizedDescription)
-        }
+        try write(ClaudeStdinEncoder.encodeUserPrompt(prompt), to: sessionId)
+        active[sessionId]?.isInterrupted = false
     }
 
     public func resolveApproval(sessionId: String, requestId: String, allow: Bool) throws {
-        guard var entry = active[sessionId] else {
-            throw ClaudeDriverError.sessionNotFound(sessionId)
-        }
-
-        var updatedInput: [String: Any]?
-        if allow,
-           let rawInput = entry.pendingInputsByRequestId.removeValue(forKey: requestId),
-           let data = rawInput.data(using: .utf8),
-           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            updatedInput = dict
-        } else {
-            entry.pendingInputsByRequestId.removeValue(forKey: requestId)
-        }
-        active[sessionId] = entry
-
-        let data = try ClaudeStdinEncoder.encodeControlResponse(
-            requestId: requestId,
-            allow: allow,
-            updatedInput: updatedInput
+        let input = active[sessionId]?.toolInputsByRequestId[requestId]
+            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        try write(
+            ClaudeStdinEncoder.encodeControlResponse(requestId: requestId, allow: allow, updatedInput: input),
+            to: sessionId
         )
-        do {
-            try entry.stdinHandle.write(contentsOf: data)
-        } catch {
-            throw ClaudeDriverError.stdinWriteFailed(error.localizedDescription)
-        }
+        active[sessionId]?.toolInputsByRequestId[requestId] = nil
+        try database?.closeApprovals(sessionId: sessionId, requestId: requestId, as: allow ? .allowed : .denied)
     }
 
-    public func interrupt(sessionId: String) {
-        guard let entry = active[sessionId] else { return }
-        entry.process.interrupt()
+    /// Stops the current turn. The session stays alive for the next prompt.
+    public func interrupt(sessionId: String) throws {
+        interruptCount += 1
+        try write(ClaudeStdinEncoder.encodeInterrupt(requestId: "tarmac-interrupt-\(interruptCount)"), to: sessionId)
+        active[sessionId]?.isInterrupted = true
     }
 
+    /// Ends the process on purpose, so no `sessionExited` event follows.
     public func terminate(sessionId: String) {
         guard let entry = active.removeValue(forKey: sessionId) else { return }
-        try? entry.stdinHandle.close()
-        if entry.process.isRunning {
-            entry.process.terminate()
-        }
-        entry.readerTask.cancel()
+        entry.process.terminate()
+        savePartialTurn(entry, sessionId: sessionId)
+        try? database?.closeApprovals(sessionId: sessionId, as: .cancelled)
     }
 
     public func drainAll() {
@@ -170,20 +138,50 @@ public actor ClaudeStreamDriver {
         }
     }
 
+    private func write(_ data: Data, to sessionId: String) throws {
+        guard let entry = active[sessionId] else { throw ClaudeDriverError.sessionNotFound(sessionId) }
+        do {
+            try entry.process.write(data)
+        } catch {
+            throw ClaudeDriverError.stdinWriteFailed(error.localizedDescription)
+        }
+    }
+
+    private func savePartialTurn(_ entry: ActiveProcess, sessionId: String) {
+        guard !entry.turnText.isEmpty else { return }
+        try? database?.appendMessage(MessageRecord(sessionId: sessionId, role: "assistant", content: entry.turnText))
+    }
+
     // MARK: - Event Handling
 
-    private func handleStdoutLine(sessionId: String, line: String) {
-        guard let parsed = ClaudeStreamParser.parseLine(line) else { return }
+    private func handleStdoutLine(sessionId: String, process: StdioProcess, line: String) {
+        // Lines still buffered from a terminated process must not touch its replacement.
+        guard active[sessionId]?.process === process, let parsed = ClaudeStreamParser.parseLine(line) else { return }
 
         switch parsed {
         case let .systemInit(nativeId, _):
-            active[sessionId]?.nativeSessionId = nativeId
+            try? database?.updateSession(id: sessionId) { $0.nativeSessionId = nativeId }
+
+        case let .messageStart(contextTokens):
+            if contextTokens > 0 {
+                try? database?.updateSession(id: sessionId) { $0.contextTokens = contextTokens }
+            }
+            if active[sessionId]?.turnText.isEmpty == false {
+                appendText("\n\n", sessionId: sessionId)
+            }
 
         case let .textDelta(delta):
-            eventContinuation.yield(.textDelta(sessionId: sessionId, delta: delta))
+            appendText(delta, sessionId: sessionId)
 
         case let .controlRequest(req):
-            active[sessionId]?.pendingInputsByRequestId[req.requestId] = req.toolInputJson
+            guard req.subtype == "can_use_tool" else {
+                if let reply = try? ClaudeStdinEncoder.encodeControlError(
+                    requestId: req.requestId,
+                    message: "Tarmac does not support '\(req.subtype)'"
+                ) { try? write(reply, to: sessionId) }
+                return
+            }
+            active[sessionId]?.toolInputsByRequestId[req.requestId] = req.toolInputJson
             let approval = PendingApprovalRecord(
                 sessionId: sessionId,
                 requestId: req.requestId,
@@ -195,43 +193,72 @@ public actor ClaudeStreamDriver {
             try? database?.upsertApproval(approval)
             eventContinuation.yield(.approvalRequested(approval))
 
+        case let .controlCancel(requestId):
+            active[sessionId]?.toolInputsByRequestId[requestId] = nil
+            try? database?.closeApprovals(sessionId: sessionId, requestId: requestId, as: .cancelled)
+            eventContinuation.yield(.approvalCancelled(sessionId: sessionId, requestId: requestId))
+
         case let .rateLimit(rate):
-            let snapshot = QuotaSnapshotRecord(
+            guard rate.fiveHourUtilization != nil || rate.sevenDayUtilization != nil else { return }
+            var snapshot = QuotaSnapshotRecord(
                 provider: .claude,
                 fiveHourUtilization: rate.fiveHourUtilization,
                 sevenDayUtilization: rate.sevenDayUtilization,
-                resetsAt: rate.resetsAt
+                resetsAt: rate.resetsAt,
+                sevenDayResetsAt: rate.sevenDayResetsAt
             )
-            try? database?.recordQuotaSnapshot(snapshot)
+            snapshot = (try? database?.recordQuotaSnapshot(snapshot)) ?? snapshot
             eventContinuation.yield(.quotaUpdated(snapshot))
 
         case let .turnResult(result):
-            if let nativeId = result.sessionId {
-                active[sessionId]?.nativeSessionId = nativeId
-            }
-            active[sessionId]?.latestContextTokens = result.totalPromptTokens
-            if !result.resultText.isEmpty || result.outputTokens > 0 {
-                let message = MessageRecord(
+            let entry = active[sessionId]
+            // An unknown starting total would bill this turn for the whole session, so count 0 once.
+            let previous = entry?.reportedCostUsd ?? result.costUsd
+            // A lower total means the CLI started counting again.
+            let costUsd = result.costUsd < previous ? result.costUsd : result.costUsd - previous
+            active[sessionId]?.reportedCostUsd = result.costUsd
+            active[sessionId]?.turnText = ""
+            active[sessionId]?.isInterrupted = false
+            try? database?.updateSession(id: sessionId) { $0.nativeCostUsd = result.costUsd }
+
+            let text = entry?.turnText.isEmpty == false ? entry!.turnText : result.resultText
+            if !text.isEmpty || result.outputTokens > 0 {
+                try? database?.appendMessage(MessageRecord(
                     sessionId: sessionId,
                     role: "assistant",
-                    content: result.resultText,
+                    content: text,
                     inputTokens: result.inputTokens,
                     cacheReadTokens: result.cacheReadTokens,
                     cacheWriteTokens: result.cacheWriteTokens,
                     outputTokens: result.outputTokens,
-                    costUsd: result.costUsd
-                )
-                try? database?.appendMessage(message)
+                    costUsd: costUsd
+                ))
             }
-            eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: result.costUsd))
+            eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: costUsd, failed: result.isError && entry?.isInterrupted != true))
 
         case .unknown:
             break
         }
     }
 
-    private func handleExit(sessionId: String, exitCode: Int32) {
-        active.removeValue(forKey: sessionId)
+    private func appendText(_ text: String, sessionId: String) {
+        active[sessionId]?.turnText += text
+        eventContinuation.yield(.textDelta(sessionId: sessionId, delta: text))
+    }
+
+    private func handleExit(sessionId: String, process: StdioProcess, exitCode: Int32) {
+        guard let entry = active[sessionId], entry.process === process else { return }
+        active[sessionId] = nil
+        savePartialTurn(entry, sessionId: sessionId)
+        if exitCode != 0 {
+            let reason = process.recentStderr
+            try? database?.appendMessage(MessageRecord(
+                sessionId: sessionId,
+                role: "system",
+                content: "claude exited with code \(exitCode)" + (reason.isEmpty ? "" : "\n\(reason)")
+            ))
+        }
+        try? database?.closeApprovals(sessionId: sessionId, as: .cancelled)
         eventContinuation.yield(.sessionExited(sessionId: sessionId, exitCode: exitCode))
     }
 }

@@ -7,6 +7,7 @@ public enum SplitAxis: String, Codable, Sendable, Equatable {
 
 public enum PaneDisplayMode: String, Codable, Sendable, Equatable {
     case chat
+    case diff
     case terminalShell   // Cmd+T: live Ghostty worktree companion shell
     case terminalResume  // Cmd+Shift+T: turn-boundary --resume handoff in Ghostty
 }
@@ -42,6 +43,14 @@ public indirect enum SplitNode: Codable, Sendable, Equatable {
             return [pane]
         case let .split(_, _, _, first, second):
             return first.allLeaves + second.allLeaves
+        }
+    }
+
+    /// Changes only when panes are added, removed or moved, not with what they show.
+    public var layoutKey: String {
+        switch self {
+        case let .leaf(pane): return pane.id.uuidString
+        case let .split(id, _, _, first, second): return "(\(id) \(first.layoutKey) \(second.layoutKey))"
         }
     }
 
@@ -157,20 +166,26 @@ public enum SplitLayoutEngine {
         currentZoomedPaneId == targetPaneId ? nil : targetPaneId
     }
 
-    /// Generates the clean turn-boundary CLI `--resume` command for `Cmd+Shift+T`.
-    public static func resumeCommand(for session: SessionRecord) -> String {
-        switch session.provider {
+    /// The CLI command that continues a session. Nil when there is nothing to resume, because a
+    /// bare `claude` would silently start a new session.
+    public static func resumeCommand(
+        for request: LaunchSessionRequest,
+        shell: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    ) -> String? {
+        guard let nativeId = request.nativeSessionId, !nativeId.isEmpty else { return nil }
+        // Keep model and effort: changing either would throw away the warm prompt cache.
+        var command: [String]
+        switch request.provider {
         case .claude:
-            if let nativeId = session.nativeSessionId, !nativeId.isEmpty {
-                return "claude --resume \(shellQuoted(nativeId))"
-            }
-            return "claude"
+            command = ["env", "-u", "ANTHROPIC_API_KEY", "claude", "--resume", nativeId]
+            if !request.effortLevel.isEmpty { command += ["--effort", request.effortLevel] }
         case .codex:
-            if let nativeId = session.nativeSessionId, !nativeId.isEmpty {
-                return "codex resume \(shellQuoted(nativeId))"
-            }
-            return "codex"
+            command = ["codex", "resume", nativeId]
+            if !request.effortLevel.isEmpty { command += ["-c", "model_reasoning_effort=\(request.effortLevel)"] }
         }
+        if !request.model.isEmpty { command += ["--model", request.model] }
+        // Apps started from Finder have a bare PATH; the login shell knows where the CLIs are.
+        return "\(shellQuoted(shell)) -lic \(shellQuoted("exec " + command.map(shellQuoted).joined(separator: " ")))"
     }
 
     private static func inserting(

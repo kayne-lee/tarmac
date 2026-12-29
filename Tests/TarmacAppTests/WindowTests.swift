@@ -1,0 +1,154 @@
+import AppKit
+import GhosttyTerminal
+import Testing
+@testable import TarmacApp
+@testable import TarmacCore
+
+/// Uses real windows and live terminals: what breaks here is AppKit moving views around.
+@MainActor
+@Suite("Windows", .serialized)
+struct WindowTests {
+    private func withStore(_ body: (TarmacWorkspaceStore, URL) async throws -> Void) async throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-app-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let database = try TarmacDatabase(path: dir.appendingPathComponent("t.sqlite").path)
+        try database.upsertProject(ProjectRecord(id: "p", name: "P", rootPath: dir.path))
+        for id in ["a", "b"] {
+            try database.upsertSession(SessionRecord(id: id, projectId: "p", title: id, provider: .claude, model: ""))
+        }
+        try await body(TarmacWorkspaceStore(databasePath: dir.appendingPathComponent("t.sqlite").path), dir)
+    }
+
+    private func open(_ store: TarmacWorkspaceStore, _ sessionId: String) -> TarmacWindowController {
+        let controller = TarmacWindowController(store: store, initialSessionId: sessionId)
+        controller.window?.orderFrontRegardless()
+        return controller
+    }
+
+    private func waitUntil(_ isDone: () -> Bool) async {
+        for _ in 0..<300 where !isDone() { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(isDone())
+    }
+
+    private func views<T: NSView>(_ type: T.Type, in view: NSView?) -> [T] {
+        guard let view else { return [] }
+        return (view as? T).map { [$0] } ?? view.subviews.flatMap { views(type, in: $0) }
+    }
+
+    @Test("Splitting, zooming and closing keep live terminals and pane widths", .timeLimit(.minutes(1)))
+    func keepsTerminals() async throws {
+        try await withStore { store, dir in
+            let controller = open(store, "a")
+            let state = controller.splitState
+            let first = state.focusedPaneId
+            state.toggleShell()
+            await waitUntil { state.terminals[first]?.first?.state.surface != nil }
+            let view = try #require(state.terminals[first]?.first?.state.attachedPlatformView)
+            let surface = try #require(state.terminals[first]?.first?.state.surface)
+            await waitUntil { view.window != nil && controller.window?.firstResponder === view }
+
+            state.splitFocused(axis: .horizontal)
+            let host = { self.views(SplitHostNSView.self, in: controller.window?.contentView).first }
+            await waitUntil { (host()?.subviews.first as? NSSplitView)?.arrangedSubviews.count == 2 }
+            let split = try #require(host()?.subviews.first as? NSSplitView)
+            split.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(state.focusedPaneId != first)
+            #expect(view.window != nil)
+            #expect(split.arrangedSubviews.allSatisfy { $0.frame.width >= 450 })
+            split.setPosition(10, ofDividerAt: 0)
+            #expect(split.arrangedSubviews[0].frame.width == 450)
+
+            // Other updates leave the arrangement and the divider alone.
+            state.select("b")
+            store.report(HandoffError.notStarted)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(host()?.subviews.first === split)
+            #expect(split.arrangedSubviews[0].frame.width == 450)
+
+            state.toggleZoomFocusedPane()
+            await waitUntil { view.window == nil }
+            state.toggleZoomFocusedPane()
+            await waitUntil { view.window != nil }
+            state.closePane(state.focusedPaneId)
+            await waitUntil { !(host()?.subviews.first is NSSplitView) }
+            #expect(view.window != nil)
+
+            // The shell also outlives the chat and other sessions in its pane.
+            state.toggleShell()
+            state.select("b")
+            state.select("a")
+            state.toggleShell()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(state.terminals[first]?.count == 1)
+            #expect(state.terminals[first]?.first?.state.surface === surface)
+            controller.close()
+        }
+    }
+
+    @Test("Windows select on their own and free everything when closed", .timeLimit(.minutes(1)))
+    func separatesWindows() async throws {
+        try await withStore { store, _ in
+            var one: TarmacWindowController? = open(store, "a")
+            let two = open(store, "a")
+            two.splitState.select("b")
+            #expect(one?.splitState.selectedSessionId == "a")
+            one?.splitState.toggleShell()
+            await waitUntil { one?.splitState.terminals.values.first?.first?.state.surface != nil }
+            weak let view = one?.splitState.terminals.values.first?.first?.state.attachedPlatformView
+            weak let closed = one
+            one?.close()
+            one = nil
+            await waitUntil { view == nil && closed == nil }
+            two.close()
+        }
+    }
+
+    @Test("Continuing in the CLI needs an idle session and blocks prompts until it ends", .timeLimit(.minutes(1)))
+    func handsOff() async throws {
+        try await withStore { store, _ in
+            let database = try #require(store.database)
+            #expect(await store.beginHandoff("a") == nil)
+            try database.updateSession(id: "a") { $0.nativeSessionId = "n"; $0.status = .running }
+            #expect(await store.beginHandoff("a") == nil)
+            try database.updateSession(id: "a") { $0.status = .completed }
+            #expect(await store.beginHandoff("a")?.nativeSessionId == "n")
+            #expect(await store.beginHandoff("a") == nil)
+            #expect(await !store.send("hi", to: "a"))
+            store.endHandoff("a")
+            #expect(store.handedOffSessionIds.isEmpty)
+        }
+    }
+
+    @Test("Menu shortcuts work while a terminal has the keyboard", .timeLimit(.minutes(1)))
+    func menuBeatsTerminal() async throws {
+        final class Target: NSObject {
+            var count = 0
+            @objc func hit() { count += 1 }
+        }
+        try await withStore { store, _ in
+            let target = Target()
+            let menu = NSMenu(), item = NSMenuItem(), submenu = NSMenu()
+            submenu.autoenablesItems = false
+            submenu.addItem(withTitle: "Split", action: #selector(Target.hit), keyEquivalent: "d").target = target
+            item.submenu = submenu
+            menu.addItem(item)
+            NSApp.mainMenu = menu
+            defer { NSApp.mainMenu = nil }
+
+            let controller = open(store, "a")
+            controller.splitState.toggleShell()
+            let terminal = { controller.splitState.terminals.values.first?.first?.state.attachedPlatformView }
+            await waitUntil { terminal() != nil && controller.window?.firstResponder === terminal() }
+            let window = try #require(controller.window)
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 1, windowNumber: window.windowNumber,
+                context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: 2
+            ))
+            #expect(window.performKeyEquivalent(with: event))
+            #expect(target.count == 1)
+            controller.close()
+        }
+    }
+}

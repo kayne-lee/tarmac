@@ -1,6 +1,14 @@
 import Foundation
 import GRDB
 
+public enum TarmacDatabaseError: Error, LocalizedError, Sendable {
+    case noFreePortBlock
+
+    public var errorDescription: String? {
+        "All worktree port blocks are in use. Settle a worktree to free one."
+    }
+}
+
 public final class TarmacDatabase: Sendable {
     public let pool: DatabasePool
 
@@ -48,12 +56,16 @@ public final class TarmacDatabase: Sendable {
                     .references("projects", onDelete: .cascade)
                 t.column("slug", .text).notNull()
                 t.column("branchName", .text).notNull()
-                t.column("path", .text).notNull().unique()
-                t.column("portBase", .integer).notNull().unique()
-                t.column("activePgid", .integer)
+                t.column("path", .text).notNull()
+                t.column("portBase", .integer).notNull()
                 t.column("createdAt", .datetime).notNull()
                 t.column("settledAt", .datetime)
             }
+            // Settled worktrees release their path and port block for reuse.
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX idx_worktrees_active_path ON worktrees(path) WHERE settledAt IS NULL;
+                CREATE UNIQUE INDEX idx_worktrees_active_port ON worktrees(portBase) WHERE settledAt IS NULL;
+                """)
 
             try db.create(table: "sessions") { t in
                 t.primaryKey("id", .text)
@@ -114,6 +126,32 @@ public final class TarmacDatabase: Sendable {
             try db.create(index: "idx_quota_provider", on: "quota_snapshots", columns: ["provider", "capturedAt"])
         }
 
+        migrator.registerMigration("v2_process_groups") { db in
+            try db.create(table: "process_groups") { t in
+                t.primaryKey("pgid", .integer)
+                t.column("worktreeId", .text).notNull()
+                    .references("worktrees", onDelete: .cascade)
+                t.column("leaderStartedAt", .double).notNull()
+                t.column("command", .text).notNull()
+            }
+        }
+
+        migrator.registerMigration("v3_project_scripts") { db in
+            try db.alter(table: "projects") { t in
+                t.add(column: "scripts", .jsonText)
+            }
+        }
+
+        migrator.registerMigration("v4_live_telemetry") { db in
+            try db.alter(table: "sessions") { t in
+                t.add(column: "contextTokens", .integer).notNull().defaults(to: 0)
+                t.add(column: "nativeCostUsd", .double)
+            }
+            try db.alter(table: "quota_snapshots") { t in
+                t.add(column: "sevenDayResetsAt", .datetime)
+            }
+        }
+
         return migrator
     }
 
@@ -139,6 +177,12 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
+    public func deleteWorktree(id: String) throws {
+        _ = try pool.write { db in
+            try WorktreeRecord.deleteOne(db, key: id)
+        }
+    }
+
     public func fetchActiveWorktrees(projectId: String? = nil) throws -> [WorktreeRecord] {
         try pool.read { db in
             var query = WorktreeRecord.filter(Column("settledAt") == nil)
@@ -149,16 +193,45 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
-    public func nextAvailablePortBase(startPort: Int = 10_000, stride: Int = 10) throws -> Int {
+    /// Allocates a free port block and inserts the worktree in one transaction, so concurrent
+    /// callers can never be handed the same block.
+    @discardableResult
+    public func insertWorktree(allocatingPort makeRecord: (_ portBase: Int) -> WorktreeRecord) throws -> WorktreeRecord {
+        try pool.write { db in
+            let worktree = makeRecord(try Self.nextAvailablePortBase(db))
+            try worktree.insert(db)
+            return worktree
+        }
+    }
+
+    static func nextAvailablePortBase(_ db: Database) throws -> Int {
+        let usedPorts = try Set(
+            Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
+        )
+        guard let free = stride(from: 10_000, through: 65_520, by: 10).first(where: { !usedPorts.contains($0) }) else {
+            throw TarmacDatabaseError.noFreePortBlock
+        }
+        return free
+    }
+
+    // MARK: - Process Groups
+
+    public func recordProcessGroup(_ group: ProcessGroupRecord) throws {
+        try pool.write { db in
+            try group.save(db)
+        }
+    }
+
+    public func fetchProcessGroups(worktreeId: String? = nil) throws -> [ProcessGroupRecord] {
         try pool.read { db in
-            let usedPorts = Set(
-                try Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
-            )
-            var candidate = startPort
-            while usedPorts.contains(candidate) {
-                candidate += stride
-            }
-            return candidate
+            guard let worktreeId else { return try ProcessGroupRecord.fetchAll(db) }
+            return try ProcessGroupRecord.filter(Column("worktreeId") == worktreeId).fetchAll(db)
+        }
+    }
+
+    public func deleteProcessGroup(pgid: Int32) throws {
+        _ = try pool.write { db in
+            try ProcessGroupRecord.deleteOne(db, key: pgid)
         }
     }
 
@@ -167,6 +240,21 @@ public final class TarmacDatabase: Sendable {
     public func upsertSession(_ session: SessionRecord) throws {
         try pool.write { db in
             try session.save(db)
+        }
+    }
+
+    public func fetchSession(id: String) throws -> SessionRecord? {
+        try pool.read { db in
+            try SessionRecord.fetchOne(db, key: id)
+        }
+    }
+
+    /// Changes only the fields `change` touches, inside one transaction. Does nothing if the
+    /// session no longer exists.
+    public func updateSession(id: String, _ change: (inout SessionRecord) -> Void) throws {
+        try pool.write { db in
+            guard var session = try SessionRecord.fetchOne(db, key: id) else { return }
+            try session.updateChanges(db, modify: change)
         }
     }
 
@@ -216,11 +304,41 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
+    /// Closes pending approvals of a session: one request, or all of them when `requestId` is nil.
+    public func closeApprovals(sessionId: String, requestId: String? = nil, as status: ApprovalStatus) throws {
+        _ = try pool.write { db in
+            var pending = PendingApprovalRecord
+                .filter(Column("sessionId") == sessionId)
+                .filter(Column("status") == ApprovalStatus.pending.rawValue)
+            if let requestId { pending = pending.filter(Column("requestId") == requestId) }
+            try pending.updateAll(db, Column("status").set(to: status.rawValue), Column("resolvedAt").set(to: Date()))
+        }
+    }
+
     // MARK: - Quota Snapshots
 
-    public func recordQuotaSnapshot(_ snapshot: QuotaSnapshotRecord) throws {
+    /// Providers often report one window at a time. The other window is carried over from the last
+    /// snapshot until it resets, so the latest row always describes both.
+    @discardableResult
+    public func recordQuotaSnapshot(_ snapshot: QuotaSnapshotRecord) throws -> QuotaSnapshotRecord {
         try pool.write { db in
-            try snapshot.insert(db)
+            var merged = snapshot
+            let previous = try QuotaSnapshotRecord
+                .filter(Column("provider") == snapshot.provider.rawValue)
+                .order(Column("capturedAt").desc)
+                .fetchOne(db)
+            if let previous {
+                if merged.fiveHourUtilization == nil, previous.resetsAt ?? .distantFuture > snapshot.capturedAt {
+                    merged.fiveHourUtilization = previous.fiveHourUtilization
+                    merged.resetsAt = previous.resetsAt
+                }
+                if merged.sevenDayUtilization == nil, previous.sevenDayResetsAt ?? .distantFuture > snapshot.capturedAt {
+                    merged.sevenDayUtilization = previous.sevenDayUtilization
+                    merged.sevenDayResetsAt = previous.sevenDayResetsAt
+                }
+            }
+            try merged.insert(db)
+            return merged
         }
     }
 

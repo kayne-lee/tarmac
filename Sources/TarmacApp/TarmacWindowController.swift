@@ -1,4 +1,5 @@
 import AppKit
+import GhosttyTerminal
 import Observation
 import SwiftUI
 import TarmacCore
@@ -8,83 +9,176 @@ import TarmacCore
 @MainActor
 @Observable
 final class WindowSplitState {
-    var rootNode: SplitNode
-    var focusedPaneId: UUID
-    var zoomedPaneId: UUID?
-    var containerWidth: Double = 1000.0
-    var localToast: String?
+    let store: TarmacWorkspaceStore
     let registry = PaneViewControllerRegistry()
+    private(set) var rootNode: SplitNode
+    private(set) var zoomedPaneId: UUID?
+    private(set) var terminals: [UUID: [PaneTerminal]] = [:]
+    var focusedPaneId: UUID
+    var isCreatingSession = false
+    @ObservationIgnored var containerWidth: Double = 1000.0
 
-    init(initialSessionId: String? = nil) {
-        let initialPane = PaneLeaf(sessionId: initialSessionId, mode: .chat)
-        self.rootNode = .leaf(initialPane)
-        self.focusedPaneId = initialPane.id
+    init(store: TarmacWorkspaceStore, initialSessionId: String? = nil) {
+        let initialPane = PaneLeaf(sessionId: initialSessionId)
+        self.store = store
+        rootNode = .leaf(initialPane)
+        focusedPaneId = initialPane.id
     }
 
-    func assignSessionToFocusedPane(_ sessionId: String?) {
-        rootNode = SplitLayoutEngine.updatingLeaf(in: rootNode, paneId: focusedPaneId) { pane in
-            var copy = pane
-            copy.sessionId = sessionId
-            return copy
+    /// The session in the focused pane. Menu shortcuts and the inbox act on it.
+    var selectedSessionId: String? {
+        rootNode.leaf(withId: focusedPaneId)?.sessionId
+    }
+
+    func showsFocus(on paneId: UUID) -> Bool {
+        focusedPaneId == paneId && rootNode.allLeaves.count > 1
+    }
+
+    /// Lists report nil when a row moves between sections; that must not empty the pane.
+    func select(_ sessionId: String?) {
+        guard let sessionId, sessionId != selectedSessionId else { return }
+        updatePane(focusedPaneId) {
+            $0.sessionId = sessionId
+            $0.mode = .chat
         }
     }
 
-    func splitFocused(axis: SplitAxis, sessionId: String? = nil) {
+    /// `Cmd+Shift+U` — jumps directly to the next `Needs You` or `Ready to Review` session.
+    func jumpToNextAttentionSession() {
+        select(AttentionInboxNavigator.nextActionableSessionId(from: store.snapshot, after: selectedSessionId))
+    }
+
+    func splitFocused(axis: SplitAxis) {
         do {
             let result = try SplitLayoutEngine.split(
                 root: rootNode,
                 targetPaneId: focusedPaneId,
                 axis: axis,
-                newSessionId: sessionId,
+                newSessionId: selectedSessionId,
                 containerWidth: containerWidth
             )
             rootNode = result.root
             focusedPaneId = result.newPaneId
             zoomedPaneId = nil
-            localToast = nil
         } catch {
-            localToast = error.localizedDescription
+            store.report(error)
         }
     }
 
     func closePane(_ paneId: UUID) {
-        guard rootNode.allLeaves.count > 1 else { return }
-        if let updated = SplitLayoutEngine.close(root: rootNode, paneId: paneId) {
-            rootNode = updated
-            if focusedPaneId == paneId {
-                focusedPaneId = updated.allLeaves.first?.id ?? focusedPaneId
+        guard rootNode.allLeaves.count > 1,
+              let updated = SplitLayoutEngine.close(root: rootNode, paneId: paneId)
+        else { return }
+        removeTerminals(paneId) { _ in true }
+        rootNode = updated
+        if focusedPaneId == paneId { focusedPaneId = updated.allLeaves[0].id }
+        if zoomedPaneId == paneId { zoomedPaneId = nil }
+    }
+
+    func toggleZoomFocusedPane() {
+        zoomedPaneId = SplitLayoutEngine.toggleZoom(currentZoomedPaneId: zoomedPaneId, targetPaneId: focusedPaneId)
+    }
+
+    func toggleDiff(_ paneId: UUID? = nil) {
+        guard let pane = rootNode.leaf(withId: paneId ?? focusedPaneId), pane.sessionId != nil else { return }
+        updatePane(pane.id) { $0.mode = pane.mode == .diff ? .chat : .diff }
+    }
+
+    // MARK: - Terminals
+
+    /// `Cmd+T`. The shell keeps running while the pane shows the chat.
+    func toggleShell(_ paneId: UUID? = nil) {
+        guard let pane = rootNode.leaf(withId: paneId ?? focusedPaneId) else { return }
+        if pane.mode != .terminalShell, terminal(in: pane, mode: .terminalShell) == nil {
+            do {
+                let request = try pane.sessionId.flatMap { try store.database?.launchRequest(sessionId: $0) }
+                addTerminal(to: pane, mode: .terminalShell, request: request, command: nil)
+            } catch {
+                return store.report(error)
             }
-            if zoomedPaneId == paneId {
-                zoomedPaneId = nil
+        }
+        updatePane(pane.id) { $0.mode = pane.mode == .terminalShell ? .chat : .terminalShell }
+    }
+
+    /// `Cmd+Shift+T`. Continues the session in its own CLI; the second press ends that CLI.
+    func toggleResume(_ paneId: UUID? = nil) {
+        guard let pane = rootNode.leaf(withId: paneId ?? focusedPaneId), let sessionId = pane.sessionId else { return }
+        if let running = terminal(in: pane, mode: .terminalResume) {
+            if pane.mode == .terminalResume {
+                removeTerminals(pane.id) { $0.id == running.id }
+            } else {
+                updatePane(pane.id) { $0.mode = .terminalResume }
+            }
+            return
+        }
+        guard !store.handedOffSessionIds.contains(sessionId) else { return store.report(HandoffError.openInTerminal) }
+        Task {
+            guard let request = await store.beginHandoff(sessionId) else { return }
+            // The pane may be gone or show another session by now.
+            guard let current = rootNode.leaf(withId: pane.id), current.sessionId == sessionId,
+                  let command = SplitLayoutEngine.resumeCommand(for: request)
+            else { return store.endHandoff(sessionId) }
+            addTerminal(to: current, mode: .terminalResume, request: request, command: command)
+            updatePane(pane.id) { $0.mode = .terminalResume }
+        }
+    }
+
+    func closeTerminals(paneId: UUID, sessionId: String?) {
+        removeTerminals(paneId) { $0.sessionId == sessionId }
+    }
+
+    /// Ends everything the window runs.
+    func close() {
+        for paneId in Array(terminals.keys) { removeTerminals(paneId) { _ in true } }
+        registry.prune(keeping: [])
+    }
+
+    private func terminal(in pane: PaneLeaf, mode: PaneDisplayMode) -> PaneTerminal? {
+        terminals[pane.id]?.first { $0.mode == mode && $0.sessionId == pane.sessionId }
+    }
+
+    private func addTerminal(to pane: PaneLeaf, mode: PaneDisplayMode, request: LaunchSessionRequest?, command: String?) {
+        var environment = request?.extraEnvironment ?? [:]
+        environment["TARMAC_PANE_ID"] = pane.id.uuidString
+        let terminal = PaneTerminal(sessionId: pane.sessionId, mode: mode, options: TerminalSurfaceOptions(
+            workingDirectory: request?.workingDirectory ?? NSHomeDirectory(),
+            envVars: environment,
+            command: command,
+            waitAfterCommand: command != nil // Keeps a failing CLI's message on screen.
+        ))
+        terminal.state.onClose = { [weak self, id = terminal.id] _ in
+            self?.removeTerminals(pane.id) { $0.id == id }
+        }
+        terminals[pane.id, default: []].append(terminal)
+    }
+
+    private func removeTerminals(_ paneId: UUID, where shouldRemove: (PaneTerminal) -> Bool) {
+        for terminal in (terminals[paneId] ?? []).filter(shouldRemove) {
+            terminals[paneId]?.removeAll { $0.id == terminal.id }
+            if terminal.mode == .terminalResume, let sessionId = terminal.sessionId { store.endHandoff(sessionId) }
+            if let pane = rootNode.leaf(withId: paneId), pane.mode == terminal.mode, pane.sessionId == terminal.sessionId {
+                updatePane(paneId) { $0.mode = .chat }
             }
         }
     }
 
-    func toggleZoomFocusedPane() {
-        zoomedPaneId = SplitLayoutEngine.toggleZoom(
-            currentZoomedPaneId: zoomedPaneId,
-            targetPaneId: focusedPaneId
-        )
-    }
-
-    func toggleTerminalMode(for paneId: UUID? = nil, mode: PaneDisplayMode) {
-        let targetId = paneId ?? focusedPaneId
-        rootNode = SplitLayoutEngine.updatingLeaf(in: rootNode, paneId: targetId) { pane in
+    private func updatePane(_ paneId: UUID, _ change: (inout PaneLeaf) -> Void) {
+        rootNode = SplitLayoutEngine.updatingLeaf(in: rootNode, paneId: paneId) { pane in
             var copy = pane
-            copy.mode = (copy.mode == mode) ? .chat : mode
+            change(&copy)
             return copy
         }
     }
 }
 
 @MainActor
-final class TarmacWindowController: NSWindowController {
+final class TarmacWindowController: NSWindowController, NSWindowDelegate {
     let splitState: WindowSplitState
-    let store: TarmacWorkspaceStore
+    var onClose: ((TarmacWindowController) -> Void)?
+    private var focusObservation: NSKeyValueObservation?
 
     init(store: TarmacWorkspaceStore, initialSessionId: String? = nil) {
-        self.store = store
-        self.splitState = WindowSplitState(initialSessionId: initialSessionId)
+        splitState = WindowSplitState(store: store, initialSessionId: initialSessionId)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1320, height: 840),
@@ -94,14 +188,31 @@ final class TarmacWindowController: NSWindowController {
         )
         window.title = "Tarmac"
         window.titlebarAppearsTransparent = true
-        window.contentView = NSHostingView(
-            rootView: TarmacShellView(store: store, splitState: splitState)
-        )
+        window.contentView = NSHostingView(rootView: TarmacShellView(store: store, splitState: splitState))
         super.init(window: window)
+        window.delegate = self
+
+        // Terminals and text fields take clicks themselves, so follow the keyboard focus instead.
+        focusObservation = window.observe(\.firstResponder) { [weak self] window, _ in
+            MainActor.assumeIsolated {
+                guard let self, let view = window.firstResponder as? NSView,
+                      let paneId = self.splitState.registry.paneId(containing: view),
+                      paneId != self.splitState.focusedPaneId
+                else { return }
+                self.splitState.focusedPaneId = paneId
+            }
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        focusObservation = nil
+        splitState.close()
+        window?.contentView = nil
+        onClose?(self)
     }
 }
