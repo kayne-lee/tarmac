@@ -1,0 +1,235 @@
+import Foundation
+import GRDB
+
+public final class TarmacDatabase: Sendable {
+    public let pool: DatabasePool
+
+    public init(path: String) throws {
+        var config = Configuration()
+        config.foreignKeysEnabled = true
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        }
+
+        let directory = (path as NSString).deletingLastPathComponent
+        if !directory.isEmpty {
+            try FileManager.default.createDirectory(
+                atPath: directory,
+                withIntermediateDirectories: true
+            )
+        }
+
+        self.pool = try DatabasePool(path: path, configuration: config)
+        try Self.migrator.migrate(pool)
+    }
+
+    public static func defaultPath() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.tarmac/tarmac.sqlite"
+    }
+
+    private static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+
+        migrator.registerMigration("v1_initial_schema") { db in
+            try db.create(table: "projects") { t in
+                t.primaryKey("id", .text)
+                t.column("name", .text).notNull()
+                t.column("rootPath", .text).notNull().unique()
+                t.column("defaultBranch", .text).notNull()
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+
+            try db.create(table: "worktrees") { t in
+                t.primaryKey("id", .text)
+                t.column("projectId", .text).notNull()
+                    .references("projects", onDelete: .cascade)
+                t.column("slug", .text).notNull()
+                t.column("branchName", .text).notNull()
+                t.column("path", .text).notNull().unique()
+                t.column("portBase", .integer).notNull().unique()
+                t.column("activePgid", .integer)
+                t.column("createdAt", .datetime).notNull()
+                t.column("settledAt", .datetime)
+            }
+
+            try db.create(table: "sessions") { t in
+                t.primaryKey("id", .text)
+                t.column("projectId", .text).notNull()
+                    .references("projects", onDelete: .cascade)
+                t.column("worktreeId", .text)
+                    .references("worktrees", onDelete: .setNull)
+                t.column("title", .text).notNull()
+                t.column("provider", .text).notNull()
+                t.column("model", .text).notNull()
+                t.column("effortLevel", .text).notNull()
+                t.column("nativeSessionId", .text)
+                t.column("status", .text).notNull()
+                t.column("attentionBucket", .text).notNull()
+                t.column("usesApiCreditOverflow", .boolean).notNull().defaults(to: false)
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+            try db.create(index: "idx_sessions_attention", on: "sessions", columns: ["attentionBucket", "updatedAt"])
+
+            try db.create(table: "messages") { t in
+                t.primaryKey("id", .text)
+                t.column("sessionId", .text).notNull()
+                    .references("sessions", onDelete: .cascade)
+                t.column("role", .text).notNull()
+                t.column("content", .text).notNull()
+                t.column("inputTokens", .integer).notNull().defaults(to: 0)
+                t.column("cacheReadTokens", .integer).notNull().defaults(to: 0)
+                t.column("cacheWriteTokens", .integer).notNull().defaults(to: 0)
+                t.column("outputTokens", .integer).notNull().defaults(to: 0)
+                t.column("costUsd", .double).notNull().defaults(to: 0)
+                t.column("createdAt", .datetime).notNull()
+            }
+            try db.create(index: "idx_messages_session", on: "messages", columns: ["sessionId", "createdAt"])
+
+            try db.create(table: "pending_approvals") { t in
+                t.primaryKey("id", .text)
+                t.column("sessionId", .text).notNull()
+                    .references("sessions", onDelete: .cascade)
+                t.column("requestId", .text).notNull()
+                t.column("toolName", .text).notNull()
+                t.column("summary", .text).notNull()
+                t.column("rawPayloadJson", .text).notNull()
+                t.column("status", .text).notNull()
+                t.column("createdAt", .datetime).notNull()
+                t.column("resolvedAt", .datetime)
+            }
+            try db.create(index: "idx_approvals_status", on: "pending_approvals", columns: ["status", "createdAt"])
+
+            try db.create(table: "quota_snapshots") { t in
+                t.primaryKey("id", .text)
+                t.column("provider", .text).notNull()
+                t.column("fiveHourUtilization", .double)
+                t.column("sevenDayUtilization", .double)
+                t.column("resetsAt", .datetime)
+                t.column("capturedAt", .datetime).notNull()
+            }
+            try db.create(index: "idx_quota_provider", on: "quota_snapshots", columns: ["provider", "capturedAt"])
+        }
+
+        return migrator
+    }
+
+    // MARK: - Projects
+
+    public func upsertProject(_ project: ProjectRecord) throws {
+        try pool.write { db in
+            try project.save(db)
+        }
+    }
+
+    public func fetchProjects() throws -> [ProjectRecord] {
+        try pool.read { db in
+            try ProjectRecord.order(Column("updatedAt").desc).fetchAll(db)
+        }
+    }
+
+    // MARK: - Worktrees
+
+    public func upsertWorktree(_ worktree: WorktreeRecord) throws {
+        try pool.write { db in
+            try worktree.save(db)
+        }
+    }
+
+    public func fetchActiveWorktrees(projectId: String? = nil) throws -> [WorktreeRecord] {
+        try pool.read { db in
+            var query = WorktreeRecord.filter(Column("settledAt") == nil)
+            if let projectId {
+                query = query.filter(Column("projectId") == projectId)
+            }
+            return try query.order(Column("createdAt").desc).fetchAll(db)
+        }
+    }
+
+    public func nextAvailablePortBase(startPort: Int = 10_000, stride: Int = 10) throws -> Int {
+        try pool.read { db in
+            let usedPorts = Set(
+                try Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
+            )
+            var candidate = startPort
+            while usedPorts.contains(candidate) {
+                candidate += stride
+            }
+            return candidate
+        }
+    }
+
+    // MARK: - Sessions & Attention Inbox
+
+    public func upsertSession(_ session: SessionRecord) throws {
+        try pool.write { db in
+            try session.save(db)
+        }
+    }
+
+    public func fetchAttentionInboxSessions() throws -> [SessionRecord] {
+        let sessions = try pool.read { db in
+            try SessionRecord.fetchAll(db)
+        }
+        return sessions.sorted { lhs, rhs in
+            if lhs.attentionBucket.sortRank != rhs.attentionBucket.sortRank {
+                return lhs.attentionBucket.sortRank < rhs.attentionBucket.sortRank
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    // MARK: - Messages
+
+    public func appendMessage(_ message: MessageRecord) throws {
+        try pool.write { db in
+            try message.insert(db)
+        }
+    }
+
+    public func fetchMessages(sessionId: String) throws -> [MessageRecord] {
+        try pool.read { db in
+            try MessageRecord
+                .filter(Column("sessionId") == sessionId)
+                .order(Column("createdAt").asc)
+                .fetchAll(db)
+        }
+    }
+
+    // MARK: - Approvals
+
+    public func upsertApproval(_ approval: PendingApprovalRecord) throws {
+        try pool.write { db in
+            try approval.save(db)
+        }
+    }
+
+    public func fetchPendingApprovals() throws -> [PendingApprovalRecord] {
+        try pool.read { db in
+            try PendingApprovalRecord
+                .filter(Column("status") == ApprovalStatus.pending.rawValue)
+                .order(Column("createdAt").asc)
+                .fetchAll(db)
+        }
+    }
+
+    // MARK: - Quota Snapshots
+
+    public func recordQuotaSnapshot(_ snapshot: QuotaSnapshotRecord) throws {
+        try pool.write { db in
+            try snapshot.insert(db)
+        }
+    }
+
+    public func latestQuotaSnapshot(provider: AgentProvider) throws -> QuotaSnapshotRecord? {
+        try pool.read { db in
+            try QuotaSnapshotRecord
+                .filter(Column("provider") == provider.rawValue)
+                .order(Column("capturedAt").desc)
+                .fetchOne(db)
+        }
+    }
+}
