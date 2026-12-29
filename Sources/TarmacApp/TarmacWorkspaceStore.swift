@@ -52,6 +52,39 @@ final class TarmacWorkspaceStore {
         return (try? database.fetchProjects())?.first { $0.id == projectId }?.rootPath
     }
 
+    var overflowAlert: QuotaOverflowAlert? {
+        QuotaPolicyEngine.evaluateOverflowAlert(
+            for: snapshot.claudeQuota ?? snapshot.codexQuota,
+            consoleCreditsConfigured: true
+        )
+    }
+
+    /// `Cmd+Shift+R`: Spawns a read-only cross-model review session on the opposite provider (Claude <-> Codex).
+    func triggerCrossModelReview(for session: SessionRecord? = nil) {
+        guard let target = session ?? selectedSession, let database else { return }
+        let workingDir = worktree(for: target)?.path
+            ?? projectRoot(for: target.projectId)
+            ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let request = PhasePipelineEngine.buildCrossModelReviewRequest(
+            fromSession: target,
+            workingDirectory: workingDir
+        )
+        let reviewSession = SessionRecord(
+            id: request.sessionId,
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+            title: "Review: \(target.title)",
+            provider: request.provider,
+            model: request.model,
+            effortLevel: request.effortLevel,
+            status: .idle,
+            attentionBucket: .readyToReview
+        )
+        try? database.upsertSession(reviewSession)
+        selectedSessionId = reviewSession.id
+        statusBanner = "Spawned read-only \(request.provider.rawValue.uppercased()) cross-review (\(request.model))"
+    }
+
     /// `Cmd+Shift+U` — jumps directly to the next `Needs You` or `Ready to Review` session.
     func jumpToNextAttentionSession() {
         if let nextId = AttentionInboxNavigator.nextActionableSessionId(

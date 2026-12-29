@@ -81,6 +81,13 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func crossModelReviewAction(_ sender: Any?) {
+        workspaceStore.triggerCrossModelReview()
+        if let nextId = workspaceStore.selectedSessionId {
+            activeWindowController?.splitState.assignSessionToFocusedPane(nextId)
+        }
+    }
+
     private func installMainMenu() {
         let mainMenu = NSMenu()
 
@@ -174,6 +181,16 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         nextItem.keyEquivalentModifierMask = [.command, .shift]
         nextItem.target = self
         inboxMenu.addItem(nextItem)
+
+        let reviewItem = NSMenuItem(
+            title: "Cross-Model Review (Claude ↔ Codex)",
+            action: #selector(crossModelReviewAction(_:)),
+            keyEquivalent: "r"
+        )
+        reviewItem.keyEquivalentModifierMask = [.command, .shift]
+        reviewItem.target = self
+        inboxMenu.addItem(reviewItem)
+
         inboxMenuItem.submenu = inboxMenu
         mainMenu.addItem(inboxMenuItem)
 
@@ -187,6 +204,26 @@ struct TarmacShellView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let alert = store.overflowAlert {
+                HStack(spacing: 10) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .foregroundStyle(.orange)
+                    Text(alert.message)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Cross-Review ⌘⇧R") {
+                        store.triggerCrossModelReview()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+                Divider()
+            }
+
             NavigationSplitView {
                 AttentionInboxView(store: store)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
