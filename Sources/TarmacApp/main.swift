@@ -1,17 +1,15 @@
 import AppKit
-import GhosttyKit
-import GhosttyTerminal
 import SwiftUI
 import TarmacCore
 
 @MainActor
 final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [TarmacWindowController] = []
-    private let workspaceStore = TarmacWorkspaceStore()
+    private lazy var workspaceStore = TarmacWorkspaceStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
-        openNewWindow(initialSessionId: workspaceStore.selectedSessionId)
+        openNewWindow()
 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -21,18 +19,40 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    private var activeWindowController: TarmacWindowController? {
-        if let key = NSApp.keyWindow {
-            return windowControllers.first { $0.window === key }
+    /// Closing the last window and then keeping the agents running leaves the app without one.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { openNewWindow() }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let workflow = workspaceStore.workflow else { return .terminateNow }
+        let working = workspaceStore.snapshot.working.count
+        if working > 0 {
+            let alert = NSAlert()
+            alert.messageText = working == 1 ? "An agent is still working" : "\(working) agents are still working"
+            alert.informativeText = "Quitting stops them. You can continue the sessions later."
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
-        return windowControllers.last
+        Task {
+            try? await workflow.stopAllProcesses()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    /// Nil while a sheet is open, so shortcuts never act on a pane behind it.
+    private var activeSplitState: WindowSplitState? {
+        windowControllers.first { $0.window === NSApp.keyWindow }?.splitState
     }
 
     private func openNewWindow(initialSessionId: String? = nil) {
-        let controller = TarmacWindowController(
-            store: workspaceStore,
-            initialSessionId: initialSessionId
-        )
+        let controller = TarmacWindowController(store: workspaceStore, initialSessionId: initialSessionId)
+        controller.onClose = { [weak self] closed in
+            self?.windowControllers.removeAll { $0 === closed }
+        }
         if let lastFrame = windowControllers.last?.window?.frame {
             controller.window?.setFrameOrigin(NSPoint(x: lastFrame.origin.x + 28, y: lastFrame.origin.y - 28))
         } else {
@@ -44,49 +64,30 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Menu Actions
 
-    @objc private func newWindowAction(_ sender: Any?) {
-        openNewWindow(initialSessionId: workspaceStore.selectedSessionId)
+    @objc private func newWindow(_ sender: Any?) {
+        openNewWindow(initialSessionId: activeSplitState?.selectedSessionId)
     }
 
-    @objc private func splitRightAction(_ sender: Any?) {
-        activeWindowController?.splitState.splitFocused(
-            axis: .horizontal,
-            sessionId: workspaceStore.selectedSessionId
-        )
+    @objc private func newSession(_ sender: Any?) { activeSplitState?.isCreatingSession = true }
+    @objc private func splitRight(_ sender: Any?) { activeSplitState?.splitFocused(axis: .horizontal) }
+    @objc private func splitDown(_ sender: Any?) { activeSplitState?.splitFocused(axis: .vertical) }
+    @objc private func toggleZoom(_ sender: Any?) { activeSplitState?.toggleZoomFocusedPane() }
+    @objc private func toggleShell(_ sender: Any?) { activeSplitState?.toggleShell() }
+    @objc private func toggleResume(_ sender: Any?) { activeSplitState?.toggleResume() }
+    @objc private func toggleDiff(_ sender: Any?) { activeSplitState?.toggleDiff() }
+    @objc private func allowApproval(_ sender: Any?) { resolveFirstApproval(allow: true) }
+    @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
+
+    private func resolveFirstApproval(allow: Bool) {
+        // Holding the keys must not answer requests that were never on screen.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        guard let sessionId = activeSplitState?.selectedSessionId,
+              let approval = workspaceStore.snapshot.pendingApprovalsBySessionId[sessionId]?.first
+        else { return NSSound.beep() }
+        workspaceStore.resolveApproval(approval, allow: allow)
     }
 
-    @objc private func splitDownAction(_ sender: Any?) {
-        activeWindowController?.splitState.splitFocused(
-            axis: .vertical,
-            sessionId: workspaceStore.selectedSessionId
-        )
-    }
-
-    @objc private func toggleZoomAction(_ sender: Any?) {
-        activeWindowController?.splitState.toggleZoomFocusedPane()
-    }
-
-    @objc private func toggleGhosttyShellAction(_ sender: Any?) {
-        activeWindowController?.splitState.toggleTerminalMode(mode: .terminalShell)
-    }
-
-    @objc private func toggleGhosttyResumeAction(_ sender: Any?) {
-        activeWindowController?.splitState.toggleTerminalMode(mode: .terminalResume)
-    }
-
-    @objc private func jumpToNextAttentionSession(_ sender: Any?) {
-        workspaceStore.jumpToNextAttentionSession()
-        if let nextId = workspaceStore.selectedSessionId {
-            activeWindowController?.splitState.assignSessionToFocusedPane(nextId)
-        }
-    }
-
-    @objc private func crossModelReviewAction(_ sender: Any?) {
-        workspaceStore.triggerCrossModelReview()
-        if let nextId = workspaceStore.selectedSessionId {
-            activeWindowController?.splitState.assignSessionToFocusedPane(nextId)
-        }
-    }
+    @objc private func jumpToNextAttentionSession(_ sender: Any?) { activeSplitState?.jumpToNextAttentionSession() }
 
     private func installMainMenu() {
         let mainMenu = NSMenu()
@@ -102,165 +103,90 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // File Menu (Cmd+N multi-window)
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
-        let newWinItem = NSMenuItem(
-            title: "New Window",
-            action: #selector(newWindowAction(_:)),
-            keyEquivalent: "n"
-        )
-        newWinItem.keyEquivalentModifierMask = [.command]
-        newWinItem.target = self
-        fileMenu.addItem(newWinItem)
+        fileMenu.addItem(item("New Session…", #selector(newSession(_:)), "n", shift: true))
+        fileMenu.addItem(item("New Window", #selector(newWindow(_:)), "n"))
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
-        // Panes Menu (Ghostty shortcuts)
+        // Without an Edit menu, ⌘C, ⌘V and ⌘A do nothing in text fields.
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
         let panesMenuItem = NSMenuItem()
         let panesMenu = NSMenu(title: "Panes")
-
-        let splitRight = NSMenuItem(
-            title: "Split Right",
-            action: #selector(splitRightAction(_:)),
-            keyEquivalent: "d"
-        )
-        splitRight.keyEquivalentModifierMask = [.command]
-        splitRight.target = self
-        panesMenu.addItem(splitRight)
-
-        let splitDown = NSMenuItem(
-            title: "Split Down",
-            action: #selector(splitDownAction(_:)),
-            keyEquivalent: "d"
-        )
-        splitDown.keyEquivalentModifierMask = [.command, .shift]
-        splitDown.target = self
-        panesMenu.addItem(splitDown)
-
-        let toggleZoom = NSMenuItem(
-            title: "Toggle Zoom Pane",
-            action: #selector(toggleZoomAction(_:)),
-            keyEquivalent: "\r"
-        )
-        toggleZoom.keyEquivalentModifierMask = [.command, .shift]
-        toggleZoom.target = self
-        panesMenu.addItem(toggleZoom)
-
+        panesMenu.addItem(item("Split Right", #selector(splitRight(_:)), "d"))
+        panesMenu.addItem(item("Split Down", #selector(splitDown(_:)), "d", shift: true))
+        panesMenu.addItem(item("Zoom Pane", #selector(toggleZoom(_:)), "\r", shift: true))
         panesMenu.addItem(.separator())
-
-        let toggleShell = NSMenuItem(
-            title: "Toggle Worktree Shell (Ghostty)",
-            action: #selector(toggleGhosttyShellAction(_:)),
-            keyEquivalent: "t"
-        )
-        toggleShell.keyEquivalentModifierMask = [.command]
-        toggleShell.target = self
-        panesMenu.addItem(toggleShell)
-
-        let toggleResume = NSMenuItem(
-            title: "Handoff to CLI --resume (Ghostty)",
-            action: #selector(toggleGhosttyResumeAction(_:)),
-            keyEquivalent: "t"
-        )
-        toggleResume.keyEquivalentModifierMask = [.command, .shift]
-        toggleResume.target = self
-        panesMenu.addItem(toggleResume)
-
+        panesMenu.addItem(item("Worktree Shell", #selector(toggleShell(_:)), "t"))
+        panesMenu.addItem(item("Continue in CLI", #selector(toggleResume(_:)), "t", shift: true))
+        panesMenu.addItem(item("Changes", #selector(toggleDiff(_:)), "e", shift: true))
         panesMenuItem.submenu = panesMenu
         mainMenu.addItem(panesMenuItem)
 
-        // Inbox Menu (Cmd+Shift+U)
         let inboxMenuItem = NSMenuItem()
         let inboxMenu = NSMenu(title: "Inbox")
-        let nextItem = NSMenuItem(
-            title: "Jump to Next Blocked / Review Session",
-            action: #selector(jumpToNextAttentionSession(_:)),
-            keyEquivalent: "u"
-        )
-        nextItem.keyEquivalentModifierMask = [.command, .shift]
-        nextItem.target = self
-        inboxMenu.addItem(nextItem)
-
-        let reviewItem = NSMenuItem(
-            title: "Cross-Model Review (Claude ↔ Codex)",
-            action: #selector(crossModelReviewAction(_:)),
-            keyEquivalent: "r"
-        )
-        reviewItem.keyEquivalentModifierMask = [.command, .shift]
-        reviewItem.target = self
-        inboxMenu.addItem(reviewItem)
-
+        inboxMenu.addItem(item("Jump to Next Blocked / Review Session", #selector(jumpToNextAttentionSession(_:)), "u", shift: true))
+        inboxMenu.addItem(item("Allow Request", #selector(allowApproval(_:)), "y"))
+        inboxMenu.addItem(item("Deny Request", #selector(denyApproval(_:)), "y", shift: true))
         inboxMenuItem.submenu = inboxMenu
         mainMenu.addItem(inboxMenuItem)
 
         NSApp.mainMenu = mainMenu
     }
+
+    private func item(_ title: String, _ action: Selector, _ key: String, shift: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = shift ? [.command, .shift] : [.command]
+        item.target = self
+        return item
+    }
 }
 
 struct TarmacShellView: View {
-    @Bindable var store: TarmacWorkspaceStore
+    let store: TarmacWorkspaceStore
     @Bindable var splitState: WindowSplitState
 
     var body: some View {
         VStack(spacing: 0) {
-            if let alert = store.overflowAlert {
-                HStack(spacing: 10) {
-                    Image(systemName: "gauge.with.dots.needle.67percent")
-                        .foregroundStyle(.orange)
-                    Text(alert.message)
-                        .font(.caption)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Cross-Review ⌘⇧R") {
-                        store.triggerCrossModelReview()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.14))
-                Divider()
-            }
-
             NavigationSplitView {
-                AttentionInboxView(store: store)
+                AttentionInboxView(store: store, splitState: splitState)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
-                    .onChange(of: store.selectedSessionId) { _, newValue in
-                        if let newValue {
-                            splitState.assignSessionToFocusedPane(newValue)
-                        }
-                    }
             } detail: {
-                SplitContainerView(
-                    rootNode: splitState.rootNode,
-                    zoomedPaneId: splitState.zoomedPaneId,
-                    focusedPaneId: splitState.focusedPaneId,
-                    store: store,
-                    registry: splitState.registry,
-                    onFocusPane: { paneId in
-                        splitState.focusedPaneId = paneId
-                    },
-                    onToggleTerminal: { paneId, mode in
-                        splitState.toggleTerminalMode(for: paneId, mode: mode)
-                    },
-                    onClosePane: { paneId in
-                        splitState.closePane(paneId)
-                    },
-                    onContainerWidthChange: { width in
-                        splitState.containerWidth = width
-                    }
-                )
+                SplitContainerView(splitState: splitState, rootNode: splitState.rootNode, zoomedPaneId: splitState.zoomedPaneId)
+                    .frame(minWidth: SplitLayoutGuardrails.minimumRequiredWidth(for: splitState.rootNode), minHeight: 320)
             }
 
             QuotaStatusBarView(
                 snapshot: store.snapshot,
-                statusBanner: splitState.localToast ?? store.statusBanner,
+                statusBanner: store.statusBanner,
                 onImportT3: { store.importFromT3Code() }
             )
         }
+        .sheet(isPresented: $splitState.isCreatingSession) {
+            NewSessionSheet(store: store) { splitState.select($0) }
+        }
     }
+}
+
+// A second instance would treat the first one's running agents and dev servers as crash leftovers.
+let lockPath = (TarmacDatabase.defaultPath() as NSString).deletingLastPathComponent
+try? FileManager.default.createDirectory(atPath: lockPath, withIntermediateDirectories: true)
+let instanceLock = open(lockPath + "/tarmac.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+guard instanceLock == -1 || flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
+    print("Tarmac is already running.")
+    exit(1)
 }
 
 let app = NSApplication.shared

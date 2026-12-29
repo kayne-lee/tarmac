@@ -10,6 +10,7 @@ public struct AttentionInboxSnapshot: Sendable, Equatable {
     public var pendingApprovalsBySessionId: [String: [PendingApprovalRecord]]
     public var claudeQuota: QuotaSnapshotRecord?
     public var codexQuota: QuotaSnapshotRecord?
+    /// Share of prompt tokens served from cache over the last five hours.
     public var cacheHitRatio: Double?
     public var projectCount: Int
 
@@ -45,6 +46,41 @@ public struct AttentionInboxSnapshot: Sendable, Equatable {
 
     public func session(withId id: String) -> SessionRecord? {
         (needsYou + readyToReview + working + done).first { $0.id == id }
+    }
+}
+
+/// One rate-limit window that has not reset yet.
+public struct QuotaWindow: Sendable, Equatable {
+    public static let fiveHours: TimeInterval = 5 * 3600
+    public static let sevenDays: TimeInterval = 7 * 86_400
+
+    public var utilization: Double
+    public var resetsAt: Date?
+    public var duration: TimeInterval
+
+    /// Utilization at reset if use continues at the current rate. Nil while the window is too
+    /// young (under 5%) for the rate to mean anything.
+    public func projectedUtilization(at now: Date = Date()) -> Double? {
+        guard let resetsAt else { return nil }
+        let elapsed = 1 - resetsAt.timeIntervalSince(now) / duration
+        return elapsed >= 0.05 && elapsed <= 1 ? utilization / elapsed : nil
+    }
+}
+
+extension QuotaSnapshotRecord {
+    public func fiveHourWindow(at now: Date = Date()) -> QuotaWindow? {
+        Self.window(fiveHourUtilization, resetsAt, QuotaWindow.fiveHours, capturedAt, now)
+    }
+
+    public func sevenDayWindow(at now: Date = Date()) -> QuotaWindow? {
+        Self.window(sevenDayUtilization, sevenDayResetsAt, QuotaWindow.sevenDays, capturedAt, now)
+    }
+
+    private static func window(
+        _ utilization: Double?, _ resetsAt: Date?, _ duration: TimeInterval, _ capturedAt: Date, _ now: Date
+    ) -> QuotaWindow? {
+        guard let utilization, resetsAt ?? capturedAt.addingTimeInterval(duration) > now else { return nil }
+        return QuotaWindow(utilization: utilization, resetsAt: resetsAt, duration: duration)
     }
 }
 
@@ -95,33 +131,6 @@ extension TarmacDatabase {
         )
     }
 
-    /// Resolves a pending approval inline and moves the session back to `.working` if no
-    /// other pending approvals remain for that session.
-    public func resolveApprovalInStore(approvalId: String, allow: Bool) throws {
-        try pool.write { db in
-            guard var approval = try PendingApprovalRecord.fetchOne(db, key: approvalId) else {
-                return
-            }
-            approval.status = allow ? .allowed : .denied
-            approval.resolvedAt = Date()
-            try approval.update(db)
-
-            let remainingCount = try PendingApprovalRecord
-                .filter(Column("sessionId") == approval.sessionId)
-                .filter(Column("status") == ApprovalStatus.pending.rawValue)
-                .fetchCount(db)
-
-            if remainingCount == 0,
-               var session = try SessionRecord.fetchOne(db, key: approval.sessionId)
-            {
-                session.status = .running
-                session.attentionBucket = .working
-                session.updatedAt = Date()
-                try session.update(db)
-            }
-        }
-    }
-
     private static func buildAttentionInboxSnapshot(in db: Database) throws -> AttentionInboxSnapshot {
         let sessions = try SessionRecord.order(Column("updatedAt").desc).fetchAll(db)
         let pendingApprovals = try PendingApprovalRecord
@@ -170,7 +179,9 @@ extension TarmacDatabase {
                     COALESCE(SUM(cacheReadTokens), 0) AS totalCacheRead,
                     COALESCE(SUM(cacheWriteTokens), 0) AS totalCacheWrite
                 FROM messages
-                """
+                WHERE createdAt > ?
+                """,
+            arguments: [Date().addingTimeInterval(-QuotaWindow.fiveHours)]
         )
         let totalInput = (row?["totalInput"] as Int?) ?? 0
         let totalCacheRead = (row?["totalCacheRead"] as Int?) ?? 0

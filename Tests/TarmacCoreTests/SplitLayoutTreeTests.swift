@@ -77,17 +77,34 @@ struct SplitLayoutTreeTests {
         let collapsed = try #require(SplitLayoutEngine.close(root: splitRes.root, paneId: splitRes.newPaneId))
         #expect(collapsed == .leaf(initial))
 
-        // --resume handoff commands for Claude and Codex
-        let claudeSession = SessionRecord(
-            projectId: "p1", title: "Claude", provider: .claude, model: "claude-opus-4-6",
-            nativeSessionId: "sess-abc"
+        var request = LaunchSessionRequest(
+            sessionId: "s", projectId: "p", workingDirectory: "/tmp", provider: .claude,
+            model: "claude-opus-4-6", effortLevel: "high"
         )
-        #expect(SplitLayoutEngine.resumeCommand(for: claudeSession) == "claude --resume 'sess-abc'")
+        #expect(SplitLayoutEngine.resumeCommand(for: request) == nil)
 
-        let codexSession = SessionRecord(
-            projectId: "p1", title: "Codex", provider: .codex, model: "gpt-5.4",
-            nativeSessionId: "thr-999"
-        )
-        #expect(SplitLayoutEngine.resumeCommand(for: codexSession) == "codex resume 'thr-999'")
+        // Run the command with stand-in CLIs: quoting has to survive two shells.
+        let bin = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-resume-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: bin) }
+        for tool in ["claude", "codex"] {
+            let file = bin.appendingPathComponent(tool)
+            try "#!/bin/sh\necho \(tool) \"$@\" key=$ANTHROPIC_API_KEY".write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        // Login shells reorder PATH, so put the stand-ins first from the profile.
+        try "PATH='\(bin.path)':$PATH".write(to: bin.appendingPathComponent(".profile"), atomically: true, encoding: .utf8)
+        func output(_ request: LaunchSessionRequest) throws -> String {
+            let command = try #require(SplitLayoutEngine.resumeCommand(for: request, shell: "/bin/sh"))
+            return try ProcessGroupReaper.runCommand(
+                executable: "/bin/sh", arguments: ["-c", command], workingDirectory: "/tmp",
+                environment: ["PATH": "/usr/bin:/bin", "HOME": bin.path, "ANTHROPIC_API_KEY": "secret"]
+            ).stdout
+        }
+        request.nativeSessionId = "sess'; echo x"
+        #expect(try output(request).contains("claude --resume sess'; echo x --effort high --model claude-opus-4-6 key=\n"))
+        request.provider = .codex
+        request.model = ""
+        #expect(try output(request).contains("codex resume sess'; echo x -c model_reasoning_effort=high"))
     }
 }

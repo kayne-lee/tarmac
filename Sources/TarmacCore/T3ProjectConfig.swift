@@ -47,6 +47,10 @@ public struct T3ProjectConfig: Codable, Sendable, Equatable {
         scripts.filter { $0.runOnWorktreeCreate == true }
     }
 
+    public var settleScripts: [Script] {
+        scripts.filter { $0.runOnSettle == true }
+    }
+
     public static func load(fromRepoRoot rootPath: String) throws -> T3ProjectConfig? {
         let configURL = URL(fileURLWithPath: rootPath).appendingPathComponent("t3.json")
         guard FileManager.default.fileExists(atPath: configURL.path) else {

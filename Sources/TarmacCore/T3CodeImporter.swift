@@ -19,7 +19,6 @@ public struct T3ImportResult: Sendable, Equatable {
     public var importedProjects: [ProjectRecord]
     public var importedWorktrees: [WorktreeRecord]
     public var importedSessions: [SessionRecord]
-    public var importedScriptsByProjectId: [String: [T3ProjectConfig.Script]]
     public var warnings: [String]
     public var elapsedMilliseconds: Double
 
@@ -27,14 +26,12 @@ public struct T3ImportResult: Sendable, Equatable {
         importedProjects: [ProjectRecord] = [],
         importedWorktrees: [WorktreeRecord] = [],
         importedSessions: [SessionRecord] = [],
-        importedScriptsByProjectId: [String: [T3ProjectConfig.Script]] = [:],
         warnings: [String] = [],
         elapsedMilliseconds: Double = 0
     ) {
         self.importedProjects = importedProjects
         self.importedWorktrees = importedWorktrees
         self.importedSessions = importedSessions
-        self.importedScriptsByProjectId = importedScriptsByProjectId
         self.warnings = warnings
         self.elapsedMilliseconds = elapsedMilliseconds
     }
@@ -85,61 +82,60 @@ public final class T3CodeImporter: Sendable {
             throw T3CodeImporterError.unreadableDatabase(error.localizedDescription)
         }
 
-        // Snapshot schema and rows inside short read-only transactions.
-        let snapshot = try sourceQueue.read { db in
-            try readSnapshot(from: db, maxThreadsPerProject: maxThreadsPerProject)
-        }
+        let snapshot = try readSnapshot(from: sourceQueue, maxThreadsPerProject: maxThreadsPerProject)
 
         var result = T3ImportResult(warnings: snapshot.warnings)
 
-        // Upsert projects (deduplicating by rootPath if already present in Tarmac).
-        let existingProjects = try database.fetchProjects()
-        var projectIdBySourceId: [String: String] = [:]
-        var projectRootById: [String: String] = [:]
-
-        for rawProject in snapshot.projects {
-            let existing = existingProjects.first { $0.rootPath == rawProject.rootPath }
-            let resolvedId = existing?.id ?? rawProject.id
-            let record = ProjectRecord(
-                id: resolvedId,
-                name: rawProject.name,
-                rootPath: rawProject.rootPath,
-                defaultBranch: existing?.defaultBranch ?? "main",
-                createdAt: existing?.createdAt ?? rawProject.createdAt,
-                updatedAt: rawProject.updatedAt
-            )
-            try database.upsertProject(record)
-            projectIdBySourceId[rawProject.id] = resolvedId
-            projectRootById[resolvedId] = record.rootPath
-            result.importedProjects.append(record)
-
-            // Prefer on-disk <repo>/t3.json; fall back to scripts_json stored in statev2.sqlite.
-            if let diskConfig = try? T3ProjectConfig.load(fromRepoRoot: record.rootPath),
-               !diskConfig.scripts.isEmpty
-            {
-                result.importedScriptsByProjectId[resolvedId] = diskConfig.scripts
-            } else if !rawProject.scripts.isEmpty {
-                result.importedScriptsByProjectId[resolvedId] = rawProject.scripts
-            }
+        // One transaction, so a failure cannot leave a half-finished import. Rows Tarmac already
+        // has are never touched: the user may have renamed, resumed or settled them since.
+        let writeResult = try database.pool.write { db in
+            var written = result
+            try Self.write(snapshot, to: db, result: &written)
+            return written
         }
+        result = writeResult
+        result.elapsedMilliseconds = Date().timeIntervalSince(startTime) * 1000.0
+        return result
+    }
 
-        // Upsert worktrees and sessions.
-        let existingWorktrees = try database.fetchActiveWorktrees()
-        var worktreeIdByPath: [String: String] = Dictionary(
-            uniqueKeysWithValues: existingWorktrees.map { ($0.path, $0.id) }
-        )
-
-        for rawThread in snapshot.threads {
-            guard let tarmacProjectId = projectIdBySourceId[rawThread.projectId] else {
+    private static func write(_ snapshot: SourceSnapshot, to db: Database, result: inout T3ImportResult) throws {
+        var projectBySourceId: [String: ProjectRecord] = [:]
+        for rawProject in snapshot.projects {
+            if let existing = try ProjectRecord
+                .filter(Column("rootPath") == rawProject.rootPath || Column("id") == rawProject.id)
+                .fetchOne(db) {
+                projectBySourceId[rawProject.id] = existing
                 continue
             }
+            let record = ProjectRecord(
+                id: rawProject.id,
+                name: rawProject.name,
+                rootPath: rawProject.rootPath,
+                scripts: rawProject.scripts.isEmpty ? nil : rawProject.scripts,
+                createdAt: rawProject.createdAt,
+                updatedAt: rawProject.updatedAt
+            )
+            try record.insert(db)
+            projectBySourceId[rawProject.id] = record
+            result.importedProjects.append(record)
+        }
+
+        // Active after settled, so a reused path resolves to its live worktree.
+        let knownWorktrees = try WorktreeRecord
+            .order(sql: "settledAt IS NULL, createdAt")
+            .fetchAll(db)
+        var worktreeByPath = Dictionary(knownWorktrees.map { ($0.path, $0) }) { $1 }
+        let pathsInUse = Set(snapshot.threads.filter { $0.settledAt == nil }.compactMap(\.worktreePath))
+
+        for rawThread in snapshot.threads {
+            guard let project = projectBySourceId[rawThread.projectId],
+                  try !SessionRecord.exists(db, key: rawThread.id)
+            else { continue }
 
             let sessionBinding = snapshot.sessionBindings[rawThread.id]
-            let rawProvider = sessionBinding?.provider
-                ?? rawThread.providerHint
-                ?? ""
-
-            guard let provider = Self.mapProvider(rawProvider) else {
+            // The thread knows its current provider. A binding may belong to an earlier one.
+            let rawProvider = rawThread.providerHint ?? sessionBinding?.provider ?? ""
+            guard let provider = mapProvider(rawProvider) else {
                 if !rawProvider.isEmpty {
                     result.warnings.append(
                         "Skipped thread '\(rawThread.title)' with unsupported provider '\(rawProvider)'"
@@ -148,67 +144,54 @@ public final class T3CodeImporter: Sendable {
                 continue
             }
 
-            var resolvedWorktreeId: String?
-            if let worktreePath = rawThread.worktreePath,
-               !worktreePath.isEmpty,
-               worktreePath != projectRootById[tarmacProjectId]
-            {
-                if let existingId = worktreeIdByPath[worktreePath] {
-                    resolvedWorktreeId = existingId
+            var worktreeId: String?
+            if let path = rawThread.worktreePath, !path.isEmpty, path != project.rootPath {
+                let isLive = pathsInUse.contains(path) && FileManager.default.fileExists(atPath: path)
+                if let existing = worktreeByPath[path], existing.settledAt == nil || !isLive {
+                    worktreeId = existing.id
                 } else {
-                    let slugBase = rawThread.branch
-                        ?? URL(fileURLWithPath: worktreePath).lastPathComponent
-                    let slug = WorktreeSandbox.sanitizeSlug(slugBase).isEmpty
-                        ? "imported-\(rawThread.id.prefix(8))"
-                        : WorktreeSandbox.sanitizeSlug(slugBase)
-                    let portBase = try database.nextAvailablePortBase()
+                    let slugBase = rawThread.branch ?? URL(fileURLWithPath: path).lastPathComponent
+                    let sanitized = WorktreeSandbox.sanitizeSlug(slugBase)
+                    let slug = sanitized.isEmpty ? "imported-\(rawThread.id.prefix(8))" : sanitized
                     let worktree = WorktreeRecord(
-                        projectId: tarmacProjectId,
+                        projectId: project.id,
                         slug: slug,
                         branchName: rawThread.branch ?? slug,
-                        path: worktreePath,
-                        portBase: portBase,
+                        path: path,
+                        portBase: try TarmacDatabase.nextAvailablePortBase(db),
                         createdAt: rawThread.createdAt,
-                        settledAt: rawThread.settledAt
+                        settledAt: isLive ? nil : (rawThread.settledAt ?? rawThread.updatedAt)
                     )
-                    try database.upsertWorktree(worktree)
-                    worktreeIdByPath[worktreePath] = worktree.id
-                    resolvedWorktreeId = worktree.id
+                    try worktree.insert(db)
+                    worktreeByPath[path] = worktree
+                    worktreeId = worktree.id
                     result.importedWorktrees.append(worktree)
                 }
             }
 
-            let model = sessionBinding?.model
-                ?? rawThread.modelHint
-                ?? (provider == .claude ? "claude-sonnet-4-6" : "gpt-5.4")
-            let effort = rawThread.effortHint ?? "medium"
-            let (status, bucket) = Self.mapStatusAndBucket(
+            let (status, bucket) = mapStatusAndBucket(
                 rawStatus: sessionBinding?.status,
                 pendingApprovals: rawThread.pendingApprovalCount,
                 settledAt: rawThread.settledAt
             )
-
             let session = SessionRecord(
                 id: rawThread.id,
-                projectId: tarmacProjectId,
-                worktreeId: resolvedWorktreeId,
+                projectId: project.id,
+                worktreeId: worktreeId,
                 title: rawThread.title,
                 provider: provider,
-                model: model,
-                effortLevel: effort,
-                nativeSessionId: sessionBinding?.nativeSessionId ?? rawThread.nativeSessionIdHint,
+                // Empty means "use the CLI's own default model".
+                model: rawThread.modelHint ?? sessionBinding?.model ?? "",
+                effortLevel: rawThread.effortHint ?? "medium",
+                nativeSessionId: rawThread.nativeSessionId ?? sessionBinding?.nativeSessionId,
                 status: status,
                 attentionBucket: bucket,
-                usesApiCreditOverflow: false,
                 createdAt: rawThread.createdAt,
                 updatedAt: rawThread.updatedAt
             )
-            try database.upsertSession(session)
+            try session.insert(db)
             result.importedSessions.append(session)
         }
-
-        result.elapsedMilliseconds = Date().timeIntervalSince(startTime) * 1000.0
-        return result
     }
 
     // MARK: - Dynamic Schema Introspection & Snapshot Reading
@@ -231,7 +214,7 @@ public final class T3CodeImporter: Sendable {
         let providerHint: String?
         let modelHint: String?
         let effortHint: String?
-        let nativeSessionIdHint: String?
+        let nativeSessionId: String?
         let pendingApprovalCount: Int
         let settledAt: Date?
         let createdAt: Date
@@ -252,55 +235,62 @@ public final class T3CodeImporter: Sendable {
         var warnings: [String] = []
     }
 
-    private func readSnapshot(from db: Database, maxThreadsPerProject: Int) throws -> SourceSnapshot {
+    private func readSnapshot(from source: DatabaseQueue, maxThreadsPerProject: Int) throws -> SourceSnapshot {
         var snapshot = SourceSnapshot()
         let tables = Set(
-            try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+            try source.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
         )
 
         // 1. Projects
         if let projectTable = ["projection_projects", "projects"].first(where: { tables.contains($0) }) {
-            let cols = try tableColumns(projectTable, in: db)
-            snapshot.projects = try readProjects(from: db, table: projectTable, columns: cols)
+            let cols = try tableColumns(projectTable, in: source)
+            snapshot.projects = try readProjects(from: source, table: projectTable, columns: cols)
         } else {
             snapshot.warnings.append("No projects table found in T3 database.")
         }
 
         // 2. Session bindings (merge legacy projection_thread_sessions, v2 provider sessions, and runtime table)
         if tables.contains("projection_thread_sessions") {
-            let cols = try tableColumns("projection_thread_sessions", in: db)
+            let cols = try tableColumns("projection_thread_sessions", in: source)
             try mergeSessionBindings(
-                from: db,
+                from: source,
                 table: "projection_thread_sessions",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
         if tables.contains("orchestration_v2_projection_provider_sessions") {
-            let cols = try tableColumns("orchestration_v2_projection_provider_sessions", in: db)
+            let cols = try tableColumns("orchestration_v2_projection_provider_sessions", in: source)
             try mergeSessionBindings(
-                from: db,
+                from: source,
                 table: "orchestration_v2_projection_provider_sessions",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
         if tables.contains("provider_session_runtime") {
-            let cols = try tableColumns("provider_session_runtime", in: db)
+            let cols = try tableColumns("provider_session_runtime", in: source)
             try mergeRuntimeBindings(
-                from: db,
+                from: source,
                 table: "provider_session_runtime",
                 columns: cols,
                 into: &snapshot.sessionBindings
             )
         }
 
+        let nativeIdByProviderThread = try readNativeThreadIds(from: source, tables: tables)
+
         // 3. Threads (projection_threads preferred, plus orchestration_v2_projection_threads fallback)
         var seenThreadIds = Set<String>()
         for candidate in ["projection_threads", "orchestration_v2_projection_threads", "threads"] {
             guard tables.contains(candidate) else { continue }
-            let cols = try tableColumns(candidate, in: db)
-            let rows = try readThreads(from: db, table: candidate, columns: cols)
+            let cols = try tableColumns(candidate, in: source)
+            let rows = try readThreads(
+                from: source,
+                table: candidate,
+                columns: cols,
+                nativeIdByProviderThread: nativeIdByProviderThread
+            )
             for row in rows where !seenThreadIds.contains(row.id) {
                 seenThreadIds.insert(row.id)
                 snapshot.threads.append(row)
@@ -322,13 +312,19 @@ public final class T3CodeImporter: Sendable {
         return snapshot
     }
 
-    private func tableColumns(_ table: String, in db: Database) throws -> Set<String> {
-        let rows = try Row.fetchAll(db, sql: "PRAGMA table_info(\(table))")
+    /// Every query runs in its own transaction and rows are decoded after it ends, so T3 Code's
+    /// writer and checkpoints are never held up for more than a few milliseconds.
+    private func fetchRows(from source: DatabaseQueue, sql: String) throws -> [Row] {
+        try source.read { try Row.fetchAll($0, sql: sql) }
+    }
+
+    private func tableColumns(_ table: String, in source: DatabaseQueue) throws -> Set<String> {
+        let rows = try fetchRows(from: source, sql: "PRAGMA table_info(\(table))")
         return Set(rows.compactMap { $0["name"] as String? })
     }
 
     private func readProjects(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>
     ) throws -> [RawProject] {
@@ -354,7 +350,7 @@ public final class T3CodeImporter: Sendable {
             sql += " WHERE \(deletedCol) IS NULL"
         }
 
-        let rows = try Row.fetchAll(db, sql: sql)
+        let rows = try fetchRows(from: source, sql: sql)
         return rows.compactMap { row in
             guard let id: String = row[idCol],
                   let rootPath: String = row[pathCol],
@@ -379,10 +375,27 @@ public final class T3CodeImporter: Sendable {
         }
     }
 
+    /// Maps T3's internal provider-thread ids to the session ids the CLIs can resume.
+    private func readNativeThreadIds(from source: DatabaseQueue, tables: Set<String>) throws -> [String: String] {
+        let table = "orchestration_v2_projection_provider_threads"
+        guard tables.contains(table),
+              try tableColumns(table, in: source).isSuperset(of: ["provider_thread_id", "payload_json"])
+        else { return [:] }
+        let rows = try fetchRows(from: source, sql: "SELECT provider_thread_id, payload_json FROM \(table)")
+        return rows.reduce(into: [:]) { ids, row in
+            guard let id: String = row["provider_thread_id"],
+                  let ref = Self.jsonObject(row["payload_json"])["nativeThreadRef"] as? [String: Any],
+                  let nativeId = ref["nativeId"] as? String
+            else { return }
+            ids[id] = nativeId
+        }
+    }
+
     private func readThreads(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
-        columns: Set<String>
+        columns: Set<String>,
+        nativeIdByProviderThread: [String: String]
     ) throws -> [RawThread] {
         guard let idCol = firstColumn(["thread_id", "id"], in: columns),
               let projectIdCol = firstColumn(["project_id", "projectId"], in: columns)
@@ -400,23 +413,25 @@ public final class T3CodeImporter: Sendable {
         let settledCol = firstColumn(["settled_at", "settledAt"], in: columns)
         let createdCol = firstColumn(["created_at", "createdAt"], in: columns)
         let updatedCol = firstColumn(["updated_at", "updatedAt"], in: columns)
-        let deletedCol = firstColumn(["deleted_at", "deletedAt"], in: columns)
+        // Current T3 versions keep most thread fields only in this JSON column.
+        let payloadCol = firstColumn(["payload_json"], in: columns)
+        let hiddenCols = ["deleted_at", "deletedAt", "archived_at"].filter(columns.contains)
 
         var selectCols = [idCol, projectIdCol]
         for col in [
             titleCol, branchCol, worktreeCol, providerCol, modelSelectionCol,
             activeProviderThreadCol, pendingApprovalCol, settledCol, createdCol,
-            updatedCol, deletedCol
+            updatedCol, payloadCol
         ].compactMap({ $0 }) {
             if !selectCols.contains(col) { selectCols.append(col) }
         }
 
         var sql = "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)"
-        if let deletedCol {
-            sql += " WHERE \(deletedCol) IS NULL"
+        if !hiddenCols.isEmpty {
+            sql += " WHERE " + hiddenCols.map { "\($0) IS NULL" }.joined(separator: " AND ")
         }
 
-        let rows = try Row.fetchAll(db, sql: sql)
+        let rows = try fetchRows(from: source, sql: sql)
         return rows.compactMap { row in
             guard let id: String = row[idCol],
                   let projectId: String = row[projectIdCol]
@@ -424,15 +439,17 @@ public final class T3CodeImporter: Sendable {
                 return nil
             }
             let title = titleCol.flatMap { row[$0] as String? } ?? "Imported Thread"
-            let branch = branchCol.flatMap { row[$0] as String? }
-            let worktreePath = worktreeCol.flatMap { row[$0] as String? }
+            let payload = Self.jsonObject(payloadCol.flatMap { row[$0] as String? })
+            let branch = branchCol.flatMap { row[$0] as String? } ?? payload["branch"] as? String
+            let worktreePath = worktreeCol.flatMap { row[$0] as String? } ?? payload["worktreePath"] as? String
             let modelSelection = Self.parseModelSelection(
-                fromJson: modelSelectionCol.flatMap { row[$0] as String? }
+                modelSelectionCol.map { Self.jsonObject(row[$0] as String?) }
+                    ?? payload["modelSelection"] as? [String: Any] ?? [:]
             )
             let providerHint = providerCol.flatMap { row[$0] as String? } ?? modelSelection.provider
-            let nativeIdHint = activeProviderThreadCol.flatMap { row[$0] as String? }
             let pendingApprovals = pendingApprovalCol.flatMap { row[$0] as Int? } ?? 0
             let settledAt = Self.parseDate(settledCol.flatMap { row[$0] })
+                ?? Self.parseDate((payload["settledAt"] as? String)?.databaseValue)
             let createdAt = Self.parseDate(createdCol.flatMap { row[$0] }) ?? Date()
             let updatedAt = Self.parseDate(updatedCol.flatMap { row[$0] }) ?? createdAt
 
@@ -445,7 +462,9 @@ public final class T3CodeImporter: Sendable {
                 providerHint: providerHint,
                 modelHint: modelSelection.model,
                 effortHint: modelSelection.effort,
-                nativeSessionIdHint: nativeIdHint,
+                nativeSessionId: activeProviderThreadCol
+                    .flatMap { row[$0] as String? }
+                    .flatMap { nativeIdByProviderThread[$0] },
                 pendingApprovalCount: pendingApprovals,
                 settledAt: settledAt,
                 createdAt: createdAt,
@@ -455,15 +474,17 @@ public final class T3CodeImporter: Sendable {
     }
 
     private func mergeSessionBindings(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>,
         into bindings: inout [String: RawSessionBinding]
     ) throws {
         guard let threadIdCol = firstColumn(["thread_id", "threadId"], in: columns) else { return }
         let providerCol = firstColumn(["provider_name", "provider"], in: columns)
-        let sessionIdCol = firstColumn(["provider_session_id", "provider_thread_id"], in: columns)
-        let threadSessionIdCol = firstColumn(["provider_thread_id"], in: columns)
+        // In the v2 tables these columns hold T3's own ids, which no CLI can resume.
+        let hasNativeIds = !table.hasPrefix("orchestration_v2")
+        let sessionIdCol = hasNativeIds ? firstColumn(["provider_session_id", "provider_thread_id"], in: columns) : nil
+        let threadSessionIdCol = hasNativeIds ? firstColumn(["provider_thread_id"], in: columns) : nil
         let modelCol = firstColumn(["model"], in: columns)
         let statusCol = firstColumn(["status"], in: columns)
 
@@ -472,7 +493,7 @@ public final class T3CodeImporter: Sendable {
             if !selectCols.contains(col) { selectCols.append(col) }
         }
 
-        let rows = try Row.fetchAll(db, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
+        let rows = try fetchRows(from: source, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
         for row in rows {
             guard let threadId: String = row[threadIdCol] else { continue }
             let provider = providerCol.flatMap { row[$0] as String? }
@@ -492,7 +513,7 @@ public final class T3CodeImporter: Sendable {
     }
 
     private func mergeRuntimeBindings(
-        from db: Database,
+        from source: DatabaseQueue,
         table: String,
         columns: Set<String>,
         into bindings: inout [String: RawSessionBinding]
@@ -507,7 +528,7 @@ public final class T3CodeImporter: Sendable {
             if !selectCols.contains(col) { selectCols.append(col) }
         }
 
-        let rows = try Row.fetchAll(db, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
+        let rows = try fetchRows(from: source, sql: "SELECT \(selectCols.joined(separator: ", ")) FROM \(table)")
         for row in rows {
             guard let threadId: String = row[threadIdCol] else { continue }
             let provider = providerCol.flatMap { row[$0] as String? }
@@ -572,31 +593,27 @@ public final class T3CodeImporter: Sendable {
         return (try? JSONDecoder().decode([T3ProjectConfig.Script].self, from: data)) ?? []
     }
 
+    private static func jsonObject(_ json: String?) -> [String: Any] {
+        json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
+    }
+
     private static func parseModelSelection(
-        fromJson json: String?
+        _ selection: [String: Any]
     ) -> (provider: String?, model: String?, effort: String?) {
-        guard let json,
-              let data = json.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return (nil, nil, nil)
+        // `options` is a dictionary in older T3 versions and a list of {id, value} in current ones.
+        var options = selection["options"] as? [String: Any] ?? [:]
+        for option in selection["options"] as? [[String: Any]] ?? [] {
+            if let id = option["id"] as? String { options[id] = option["value"] }
         }
-        let provider = (dict["provider"] as? String) ?? (dict["providerName"] as? String)
-        let model = dict["model"] as? String
-        let options = dict["options"] as? [String: Any]
-        let effort = (options?["reasoningEffort"] as? String)
-            ?? (options?["effort"] as? String)
-            ?? (dict["effort"] as? String)
-        return (provider, model, effort)
+        return (
+            provider: (selection["provider"] ?? selection["providerName"] ?? selection["instanceId"]) as? String,
+            model: selection["model"] as? String,
+            effort: (options["reasoningEffort"] ?? options["effort"] ?? selection["effort"]) as? String
+        )
     }
 
     private static func extractSessionId(fromCursorJson json: String?) -> String? {
-        guard let json,
-              let data = json.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
+        let dict = jsonObject(json)
         return (dict["sessionId"] as? String)
             ?? (dict["threadId"] as? String)
             ?? (dict["conversationId"] as? String)
@@ -605,11 +622,8 @@ public final class T3CodeImporter: Sendable {
     private static func parseDate(_ value: DatabaseValue?) -> Date? {
         guard let value, !value.isNull else { return nil }
         if let str = String.fromDatabaseValue(value) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = iso.date(from: str) { return date }
-            iso.formatOptions = [.withInternetDateTime]
-            if let date = iso.date(from: str) { return date }
+            if let date = (try? Date(str, strategy: .iso8601.year().month().day().time(includingFractionalSeconds: true)))
+                ?? (try? Date(str, strategy: .iso8601)) { return date }
         }
         if let seconds = Double.fromDatabaseValue(value) {
             // Heuristic: milliseconds vs seconds since epoch.
