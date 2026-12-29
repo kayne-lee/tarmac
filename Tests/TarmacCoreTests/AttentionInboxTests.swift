@@ -237,4 +237,91 @@ struct AttentionInboxTests {
             ))
         }
     }
+
+    @Test("Concurrent settles of sessions sharing a worktree remove it exactly once")
+    func concurrentSettlesRemoveSharedWorktreeOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-conc-\(UUID().uuidString)")
+        let repo = root.appendingPathComponent("repo")
+        let trees = root.appendingPathComponent("trees")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func git(_ args: [String]) throws {
+            let res = try ProcessGroupReaper.runCommand(
+                executable: "/usr/bin/git", arguments: args, workingDirectory: repo.path
+            )
+            #expect(res.exitCode == 0)
+        }
+        try git(["init", "-b", "main"])
+        try git(["config", "user.email", "tarmac@example.com"])
+        try git(["config", "user.name", "Tarmac"])
+        try "hello\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try git(["add", "README.md"])
+        try git(["commit", "-m", "init"])
+
+        let db = try TarmacDatabase(path: root.appendingPathComponent("t.sqlite").path)
+        let project = ProjectRecord(id: "p", name: "Repo", rootPath: repo.path)
+        try db.upsertProject(project)
+        let sandbox = WorktreeSandbox(database: db, worktreesBaseDirectory: trees.path)
+        let workflow = SessionWorkflow(
+            database: db, supervisor: LocalSessionSupervisor(database: db), sandbox: sandbox
+        )
+
+        let first = try await workflow.createSession(
+            in: project, title: "Plan", provider: .claude, model: "", effortLevel: "medium", usesWorktree: true
+        )
+        let worktreeId = try #require(first.worktreeId)
+        let second = SessionRecord(
+            id: "exec-2", projectId: project.id, worktreeId: worktreeId,
+            title: "Execute", provider: .claude, model: ""
+        )
+        try db.upsertSession(second)
+
+        async let s1: Void = workflow.settle(sessionId: first.id)
+        async let s2: Void = workflow.settle(sessionId: second.id)
+        _ = try await (s1, s2)
+
+        #expect(try db.fetchSession(id: first.id)?.status == .settled)
+        #expect(try db.fetchSession(id: second.id)?.status == .settled)
+        #expect(try db.fetchActiveWorktrees(projectId: project.id).isEmpty)
+    }
+
+    @Test("Settling without force succeeds when the worktree directory is already missing on disk")
+    func settleMissingDirectorySucceedsWithoutForce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-missing-\(UUID().uuidString)")
+        let repo = root.appendingPathComponent("repo")
+        let trees = root.appendingPathComponent("trees")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func git(_ args: [String]) throws {
+            let res = try ProcessGroupReaper.runCommand(
+                executable: "/usr/bin/git", arguments: args, workingDirectory: repo.path
+            )
+            #expect(res.exitCode == 0)
+        }
+        try git(["init", "-b", "main"])
+        try git(["config", "user.email", "tarmac@example.com"])
+        try git(["config", "user.name", "Tarmac"])
+        try "hello\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try git(["add", "README.md"])
+        try git(["commit", "-m", "init"])
+
+        let db = try TarmacDatabase(path: root.appendingPathComponent("t.sqlite").path)
+        let sandbox = WorktreeSandbox(database: db, worktreesBaseDirectory: trees.path)
+        let workflow = SessionWorkflow(
+            database: db, supervisor: LocalSessionSupervisor(database: db), sandbox: sandbox
+        )
+        let project = try workflow.openProject(at: repo.path)
+
+        let session = try await workflow.createSession(
+            in: project, title: "Gone", provider: .claude, model: "", effortLevel: "medium", usesWorktree: true
+        )
+        let worktree = try #require(try db.fetchActiveWorktrees().first)
+        try FileManager.default.removeItem(atPath: worktree.path)
+
+        try await workflow.settle(sessionId: session.id, force: false)
+        #expect(try db.fetchSession(id: session.id)?.status == .settled)
+        #expect(try db.fetchActiveWorktrees().isEmpty)
+    }
 }

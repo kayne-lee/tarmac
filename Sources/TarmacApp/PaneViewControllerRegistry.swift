@@ -164,7 +164,8 @@ struct PaneView: View {
                     splitState.toggleResume(paneId)
                 }
                 if session.status != .settled {
-                    Button("Settle") { store.settle(session) }
+                    Button(store.settlingSessionIds.contains(session.id) ? "Settling…" : "Settle") { store.settle(session) }
+                        .disabled(store.settlingSessionIds.contains(session.id))
                         .help("End the agent, remove its worktree and move the session to Done. The branch is kept.")
                 }
             }
