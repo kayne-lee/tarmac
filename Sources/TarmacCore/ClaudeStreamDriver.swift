@@ -103,7 +103,6 @@ public actor ClaudeStreamDriver {
 
     public func sendPrompt(sessionId: String, prompt: String) throws {
         try write(ClaudeStdinEncoder.encodeUserPrompt(prompt), to: sessionId)
-        active[sessionId]?.isInterrupted = false
     }
 
     public func resolveApproval(sessionId: String, requestId: String, allow: Bool) throws {
