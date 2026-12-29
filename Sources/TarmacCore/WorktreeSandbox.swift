@@ -5,6 +5,7 @@ public enum WorktreeSandboxError: Error, LocalizedError, Sendable {
     case invalidSlug(String)
     case gitFailed(String)
     case uncommittedChanges(path: String)
+    case commitsWithoutBranch(path: String)
 
     public var errorDescription: String? {
         switch self {
@@ -14,6 +15,8 @@ public enum WorktreeSandboxError: Error, LocalizedError, Sendable {
             return "Git worktree operation failed: \(msg)"
         case let .uncommittedChanges(path):
             return "Worktree at \(path) has uncommitted changes"
+        case let .commitsWithoutBranch(path):
+            return "Worktree at \(path) has commits that are on no branch"
         }
     }
 }
@@ -207,6 +210,11 @@ public final class WorktreeSandbox: Sendable {
 
     // MARK: - Helpers
 
+    /// Imported worktrees belong to T3 Code, which may still use them.
+    func isOwned(_ worktree: WorktreeRecord) -> Bool {
+        worktree.path.hasPrefix(worktreesBaseDirectory + "/")
+    }
+
     @discardableResult
     private func git(_ arguments: [String], in directory: String) throws -> String {
         let result = try ProcessGroupReaper.runCommand(
@@ -220,9 +228,12 @@ public final class WorktreeSandbox: Sendable {
         return result.stdout
     }
 
-    private func requireClean(_ worktree: WorktreeRecord) throws {
+    func requireClean(_ worktree: WorktreeRecord) throws {
         guard try git(["status", "--porcelain"], in: worktree.path).isEmpty else {
             throw WorktreeSandboxError.uncommittedChanges(path: worktree.path)
+        }
+        guard try !git(["for-each-ref", "--count=1", "--contains", "HEAD"], in: worktree.path).isEmpty else {
+            throw WorktreeSandboxError.commitsWithoutBranch(path: worktree.path)
         }
     }
 

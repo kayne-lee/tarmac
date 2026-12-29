@@ -5,6 +5,7 @@ import Foundation
 public actor LocalSessionSupervisor: SessionSupervisor {
     private let claudeDriver: ClaudeStreamDriver
     private let codexDriver: CodexAppServerDriver
+    private let database: TarmacDatabase?
     private var providerBySessionId: [String: AgentProvider] = [:]
     private let continuation: AsyncStream<AgentSessionEvent>.Continuation
     private let mergedStream: AsyncStream<AgentSessionEvent>
@@ -17,6 +18,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     ) {
         let claude = claudeDriver ?? ClaudeStreamDriver(database: database)
         let codex = codexDriver ?? CodexAppServerDriver(transport: ProcessCodexTransport(), database: database)
+        self.database = database
         self.claudeDriver = claude
         self.codexDriver = codex
 
@@ -29,11 +31,13 @@ public actor LocalSessionSupervisor: SessionSupervisor {
 
         let t1 = Task.detached {
             for await event in claudeEvents {
+                try? database?.apply(event)
                 cont.yield(event)
             }
         }
         let t2 = Task.detached {
             for await event in codexEvents {
+                try? database?.apply(event)
                 cont.yield(event)
             }
         }
@@ -51,6 +55,32 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     }
 
     public func sendPrompt(sessionId: String, prompt: String) async throws {
+        if let database, await !isActive(sessionId: sessionId) {
+            let request = try database.launchRequest(sessionId: sessionId)
+            do {
+                try await launch(request)
+            } catch {
+                _ = try? database.setState(sessionId, .failed, .needsYou)
+                throw error
+            }
+        }
+        let previous = try database?.fetchSession(id: sessionId)
+        // Before sending: a fast turn could otherwise finish first and then be marked as running.
+        if let database, try !database.setState(sessionId, .running, .working) {
+            // Settled while the agent was starting.
+            await terminate(sessionId: sessionId)
+            throw SessionWorkflowError.settled
+        }
+        do {
+            try await deliver(prompt, to: sessionId)
+        } catch {
+            if let previous { _ = try? database?.setState(sessionId, previous.status, previous.attentionBucket) }
+            throw error
+        }
+    }
+
+    private func deliver(_ prompt: String, to sessionId: String) async throws {
+        let sentAt = Date()
         switch providerBySessionId[sessionId] {
         case .claude:
             try await claudeDriver.sendPrompt(sessionId: sessionId, prompt: prompt)
@@ -59,6 +89,9 @@ public actor LocalSessionSupervisor: SessionSupervisor {
         case nil:
             throw ClaudeDriverError.sessionNotFound(sessionId)
         }
+        try database?.appendMessage(MessageRecord(
+            sessionId: sessionId, role: "user", content: prompt, createdAt: sentAt
+        ))
     }
 
     public func resolveApproval(sessionId: String, requestId: String, allow: Bool) async throws {
@@ -74,6 +107,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
         case nil:
             throw ClaudeDriverError.sessionNotFound(sessionId)
         }
+        try database?.syncApprovalState(sessionId: sessionId)
     }
 
     public func interrupt(sessionId: String) async throws {
