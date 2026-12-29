@@ -98,6 +98,16 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
     }
 }
 
+/// A process group Tarmac started inside a worktree. `leaderStartedAt` guards against pid reuse.
+public struct ProcessGroupRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "process_groups"
+
+    public var pgid: Int32
+    public var worktreeId: String
+    public var leaderStartedAt: Double
+    public var command: String
+}
+
 public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "sessions"
 
