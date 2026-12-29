@@ -144,17 +144,15 @@ final class TarmacWorkspaceStore {
         Task {
             do {
                 try await workflow?.settle(sessionId: session.id)
-            } catch WorktreeSandboxError.uncommittedChanges(let path) {
+            } catch {
                 let alert = NSAlert()
                 alert.alertStyle = .critical
-                alert.messageText = "Discard uncommitted changes?"
-                alert.informativeText = "\(path) has changes that are not committed. Settling deletes them for good."
+                alert.messageText = "Settle “\(session.title)” anyway?"
+                alert.informativeText = "\(error.localizedDescription)\n\nSettling deletes the worktree and everything in it that is not on a branch, for good."
                 alert.addButton(withTitle: "Cancel")
-                alert.addButton(withTitle: "Discard and Settle").hasDestructiveAction = true
+                alert.addButton(withTitle: "Delete and Settle").hasDestructiveAction = true
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
                 do { try await workflow?.settle(sessionId: session.id, force: true) } catch { report(error) }
-            } catch {
-                report(error)
             }
             liveText[session.id] = nil
         }

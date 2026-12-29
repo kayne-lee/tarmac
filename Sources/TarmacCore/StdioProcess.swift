@@ -66,6 +66,13 @@ final class StdioProcess: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
+    /// Closing the pipes is not enough: `claude` finishes its turn, tools included, without them.
+    func stop() async {
+        terminate()
+        for _ in 0..<60 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+
     func waitForExit() async -> Int32 {
         for await code in exitCode { return code }
         return process.terminationStatus

@@ -51,7 +51,7 @@ struct SessionView: View {
             LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(messages, id: \.id) { MessageRow(role: $0.role, text: $0.content) }
                 if let live = store.liveText[session.id], !live.isEmpty {
-                    MessageRow(role: "assistant", text: live)
+                    MessageRow(role: "assistant", text: live, isLive: true)
                 } else if session.status == .running {
                     ProgressView().controlSize(.small)
                 }
@@ -108,13 +108,15 @@ struct SessionView: View {
 private struct MessageRow: View {
     let role: String
     let text: String
+    /// Parsing the whole reply again for every new word would get slower and slower.
+    var isLive = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(role.capitalized)
                 .font(.caption.bold())
                 .foregroundStyle(role == "system" ? .red : .secondary)
-            Text(markdown)
+            Text(isLive ? AttributedString(text) : markdown)
                 .textSelection(.enabled)
         }
     }

@@ -112,7 +112,9 @@ public enum ClaudeLaunchBuilder {
             "--verbose",
             "--include-partial-messages",
             "--permission-prompts", "host",
-            "--permission-prompt-tool", "stdio"
+            "--permission-prompt-tool", "stdio",
+            // shortcut: Claude asks in plain text instead, until Tarmac can show and answer its questions.
+            "--disallowedTools", "AskUserQuestion"
         ]
         if !request.model.isEmpty {
             args += ["--model", request.model]

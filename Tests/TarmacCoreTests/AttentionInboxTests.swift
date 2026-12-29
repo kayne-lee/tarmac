@@ -104,7 +104,7 @@ struct AttentionInboxTests {
         try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
         for args in [
             ["init", "-q", "-b", "main"],
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]
+            ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]
         ] {
             _ = try ProcessGroupReaper.runCommand(executable: "/usr/bin/git", arguments: args, workingDirectory: repo)
         }
@@ -152,11 +152,45 @@ struct AttentionInboxTests {
         // Unsaved work stops the settle before the agent is ended.
         await #expect(throws: WorktreeSandboxError.self) { try await workflow.settle(sessionId: id) }
         #expect(await supervisor.isActive(sessionId: id))
+
+        // A failing settle script leaves the session usable; a prompt during a settle never revives the agent.
+        try FileManager.default.removeItem(atPath: path + "/out.txt")
+        try #"{"scripts":[{"name":"s","command":"sleep 1; exit 1","runOnSettle":true}]}"#
+            .write(toFile: repo + "/t3.json", atomically: true, encoding: .utf8)
+        let settling = Task { try await workflow.settle(sessionId: id) }
+        while try db.fetchSession(id: id)?.status != .settled { try await Task.sleep(for: .milliseconds(5)) }
+        await #expect(throws: SessionWorkflowError.self) { try await supervisor.sendPrompt(sessionId: id, prompt: "x") }
+        await #expect(throws: (any Error).self) { try await settling.value }
+        #expect(try bucket() == .readyToReview)
+        #expect(await !supervisor.isActive(sessionId: id))
+
+        // Commits on a detached HEAD would be lost.
+        for args in [["checkout", "-q", "--detach"], ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] {
+            _ = try ProcessGroupReaper.runCommand(executable: "/usr/bin/git", arguments: args, workingDirectory: path)
+        }
+        await #expect(throws: WorktreeSandboxError.self) { try await workflow.settle(sessionId: id) }
         try await workflow.settle(sessionId: id, force: true)
         #expect(try bucket() == .done)
         #expect(await !supervisor.isActive(sessionId: id))
         #expect(!FileManager.default.fileExists(atPath: path))
         await #expect(throws: SessionWorkflowError.self) { try await supervisor.sendPrompt(sessionId: id, prompt: "x") }
+    }
+
+    @Test("Settling keeps a worktree that T3 Code created")
+    func keepsForeignWorktree() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-t3-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tree = dir.appendingPathComponent("t3-tree").path
+        try FileManager.default.createDirectory(atPath: tree, withIntermediateDirectories: true)
+        let db = try TarmacDatabase(path: dir.appendingPathComponent("t.sqlite").path)
+        try db.upsertProject(ProjectRecord(id: "p", name: "P", rootPath: dir.path))
+        let worktree = try db.insertWorktree {
+            WorktreeRecord(projectId: "p", slug: "w", branchName: "w", path: tree, portBase: $0)
+        }
+        try db.upsertSession(SessionRecord(id: "s", projectId: "p", worktreeId: worktree.id, title: "S", provider: .claude, model: ""))
+        try await SessionWorkflow(database: db, supervisor: LocalSessionSupervisor(database: db)).settle(sessionId: "s")
+        #expect(try db.fetchSession(id: "s")?.status == .settled)
+        #expect(FileManager.default.fileExists(atPath: tree))
     }
 
     @Test("A restart clears running state and unanswerable approvals")

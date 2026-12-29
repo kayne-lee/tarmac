@@ -19,8 +19,28 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        try? workspaceStore.workflow?.stopAllProcesses()
+    /// Closing the last window and then keeping the agents running leaves the app without one.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { openNewWindow() }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let workflow = workspaceStore.workflow else { return .terminateNow }
+        let working = workspaceStore.snapshot.working.count
+        if working > 0 {
+            let alert = NSAlert()
+            alert.messageText = working == 1 ? "An agent is still working" : "\(working) agents are still working"
+            alert.informativeText = "Quitting stops them. You can continue the sessions later."
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        }
+        Task {
+            try? await workflow.stopAllProcesses()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     /// Nil while a sheet is open, so shortcuts never act on a pane behind it.
@@ -59,6 +79,8 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
 
     private func resolveFirstApproval(allow: Bool) {
+        // Holding the keys must not answer requests that were never on screen.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
         guard let sessionId = activeSplitState?.selectedSessionId,
               let approval = workspaceStore.snapshot.pendingApprovalsBySessionId[sessionId]?.first
         else { return NSSound.beep() }

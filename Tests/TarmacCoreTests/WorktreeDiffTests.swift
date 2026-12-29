@@ -14,7 +14,7 @@ struct WorktreeDiffTests {
         func git(_ directory: URL, _ arguments: String...) throws -> String {
             let result = try ProcessGroupReaper.runCommand(
                 executable: "/usr/bin/git",
-                arguments: ["-c", "user.name=t", "-c", "user.email=t@example.com"] + arguments,
+                arguments: ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.com"] + arguments,
                 workingDirectory: directory.path
             )
             try #require(result.exitCode == 0, "\(result.stderr)")
