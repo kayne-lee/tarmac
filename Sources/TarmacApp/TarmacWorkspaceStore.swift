@@ -35,6 +35,7 @@ final class TarmacWorkspaceStore {
     /// Text of turns still in progress. Finished turns come from the database.
     private(set) var liveText: [String: String] = [:]
     private(set) var sendingSessionIds: Set<String> = []
+    private(set) var settlingSessionIds: Set<String> = []
     /// Sessions continued in a CLI. Two processes must never write to one agent session.
     private(set) var handedOffSessionIds: Set<String> = []
     /// Sessions that are writing a handoff, and where the plan goes next.
@@ -236,7 +237,10 @@ final class TarmacWorkspaceStore {
 
     func settle(_ session: SessionRecord) {
         guard !handedOffSessionIds.contains(session.id) else { return report(HandoffError.openInTerminal) }
+        guard settlingSessionIds.insert(session.id).inserted else { return }
+        pendingExecutions[session.id] = nil
         Task {
+            defer { settlingSessionIds.remove(session.id) }
             do {
                 try await workflow?.settle(sessionId: session.id)
             } catch {
