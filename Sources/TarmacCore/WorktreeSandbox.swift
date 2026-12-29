@@ -239,7 +239,7 @@ public final class WorktreeSandbox: Sendable {
 
     /// Hides files Tarmac generates via the repo-local `info/exclude`; otherwise they make every
     /// worktree look modified and `git worktree remove` refuses to run.
-    private func excludeFromGit(_ names: [String], projectRoot: String) throws {
+    func excludeFromGit(_ names: [String], projectRoot: String) throws {
         let gitDir = try git(["rev-parse", "--path-format=absolute", "--git-common-dir"], in: projectRoot)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let infoDir = URL(fileURLWithPath: gitDir).appendingPathComponent("info")

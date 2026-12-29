@@ -1,222 +1,129 @@
 import Foundation
 
+/// API list prices per million tokens. Tarmac only uses them for estimates it labels as such.
 public struct ModelRateCard: Sendable, Equatable {
-    public let baseInputPerMTok: Double
-    public let cacheReadPerMTok: Double
-    public let cacheWrite5mPerMTok: Double
-    public let outputPerMTok: Double
+    public let input: Double
+    public let cacheRead: Double
+    public let output: Double
+    // shortcut: assumes 5-minute cache entries. One-hour entries cost 2x; split them when the CLI reports them.
+    public var cacheWrite: Double { input * 1.25 }
 
-    public init(
-        baseInputPerMTok: Double,
-        cacheReadPerMTok: Double,
-        cacheWrite5mPerMTok: Double,
-        outputPerMTok: Double
-    ) {
-        self.baseInputPerMTok = baseInputPerMTok
-        self.cacheReadPerMTok = cacheReadPerMTok
-        self.cacheWrite5mPerMTok = cacheWrite5mPerMTok
-        self.outputPerMTok = outputPerMTok
+    /// List prices of November 2026. Models that are not listed get no dollar figures.
+    private static let cards: [String: ModelRateCard] = [
+        "claude-fable-5-2": .init(input: 8, cacheRead: 0.2, output: 40),
+        "claude-fable-5-1": .init(input: 10, cacheRead: 0.25, output: 50),
+        "claude-fable-5": .init(input: 10, cacheRead: 1, output: 50),
+        "claude-opus-5-5": .init(input: 4, cacheRead: 0.2, output: 20),
+        "claude-opus-5": .init(input: 5, cacheRead: 0.5, output: 25),
+        "claude-opus-4-8": .init(input: 5, cacheRead: 0.5, output: 25),
+        "claude-opus-4-7": .init(input: 5, cacheRead: 0.5, output: 25),
+        "claude-opus-4-6": .init(input: 5, cacheRead: 0.5, output: 25),
+        "claude-sonnet-5-5": .init(input: 2, cacheRead: 0.1, output: 10),
+        "claude-sonnet-5": .init(input: 2, cacheRead: 0.2, output: 10),
+        "claude-sonnet-4-6": .init(input: 3, cacheRead: 0.3, output: 15),
+        "claude-haiku-5-5": .init(input: 0.1, cacheRead: 0.01, output: 0.5),
+        "claude-haiku-4-5": .init(input: 1, cacheRead: 0.1, output: 5)
+    ]
+
+    public static func rates(forModel model: String, promptTokens: Int = 0) -> ModelRateCard? {
+        // The CLI reports ids such as `claude-opus-5-5[1m]` or `claude-haiku-4-5-20251001`.
+        let id = model.replacing(/\[.*\]$/, with: "").replacing(/-\d{8}$/, with: "")
+        // Longer prompts cost more here. A turn adds up several prompts, so this errs on the expensive side.
+        if id == "claude-haiku-5-5", promptTokens > 100_000 { return .init(input: 0.5, cacheRead: 0.05, output: 2.5) }
+        return cards[id]
     }
 
-    public static let claudeOpus = ModelRateCard(
-        baseInputPerMTok: 4.00,
-        cacheReadPerMTok: 0.20,
-        cacheWrite5mPerMTok: 5.00,
-        outputPerMTok: 20.00
-    )
-
-    public static let claudeSonnet = ModelRateCard(
-        baseInputPerMTok: 2.00,
-        cacheReadPerMTok: 0.10,
-        cacheWrite5mPerMTok: 2.50,
-        outputPerMTok: 10.00
-    )
-
-    public static let claudeHaikuUnder100K = ModelRateCard(
-        baseInputPerMTok: 0.10,
-        cacheReadPerMTok: 0.01,
-        cacheWrite5mPerMTok: 0.125,
-        outputPerMTok: 0.50
-    )
-
-    public static let claudeHaikuOver100K = ModelRateCard(
-        baseInputPerMTok: 0.50,
-        cacheReadPerMTok: 0.05,
-        cacheWrite5mPerMTok: 0.625,
-        outputPerMTok: 2.50
-    )
-
-    public static func rateCard(forModel model: String, totalPromptTokens: Int = 0) -> ModelRateCard {
-        let lower = model.lowercased()
-        if lower.contains("opus") { return .claudeOpus }
-        if lower.contains("haiku") {
-            return totalPromptTokens > 100_000 ? .claudeHaikuOver100K : .claudeHaikuUnder100K
-        }
-        return .claudeSonnet
-    }
-
-    public func turnCostUsd(
-        inputTokens: Int,
-        cacheReadTokens: Int,
-        cacheWriteTokens: Int,
-        outputTokens: Int
-    ) -> Double {
-        let m = 1_000_000.0
-        return (Double(inputTokens) / m) * baseInputPerMTok
-            + (Double(cacheReadTokens) / m) * cacheReadPerMTok
-            + (Double(cacheWriteTokens) / m) * cacheWrite5mPerMTok
-            + (Double(outputTokens) / m) * outputPerMTok
+    func cost(input: Int, cacheRead: Int, cacheWrite: Int, output: Int) -> Double {
+        (Double(input) * self.input + Double(cacheRead) * self.cacheRead
+            + Double(cacheWrite) * self.cacheWrite + Double(output) * self.output) / 1_000_000
     }
 }
 
-public enum CacheSwitchAssessment: Sendable, Equatable {
-    case safe(reason: String)
-    case cacheBustWarning(
-        estimatedColdWriteUsd: Double,
-        contextTokens: Int,
-        idleSeconds: TimeInterval,
-        recommendedAction: String
-    )
+/// What a turn is worth at API prices, against the same turn on the flagship model without any
+/// model switch. On a subscription this is quota value, not cash.
+public struct SavingsReceipt: Sendable, Equatable {
+    public static let flagshipModel = "claude-opus-5-5"
+
+    public let actualUsd: Double
+    public let flagshipUsd: Double
+    /// The part of `actualUsd` that only a model or effort switch caused.
+    public let coldWritePenaltyUsd: Double
+    public var savedUsd: Double { flagshipUsd - actualUsd }
+
+    /// Nil for models without a known price.
+    public init?(for message: MessageRecord) {
+        let prompt = message.inputTokens + message.cacheReadTokens + message.cacheWriteTokens
+        guard prompt + message.outputTokens > 0,
+              let actual = ModelRateCard.rates(forModel: message.model, promptTokens: prompt),
+              let flagship = ModelRateCard.rates(forModel: Self.flagshipModel)
+        else { return nil }
+        let cold = min(message.coldWriteTokens, message.cacheWriteTokens)
+        actualUsd = actual.cost(
+            input: message.inputTokens, cacheRead: message.cacheReadTokens,
+            cacheWrite: message.cacheWriteTokens, output: message.outputTokens
+        )
+        // Without the switch these tokens would have been read from the cache.
+        flagshipUsd = flagship.cost(
+            input: message.inputTokens, cacheRead: message.cacheReadTokens + cold,
+            cacheWrite: message.cacheWriteTokens - cold, output: message.outputTokens
+        )
+        coldWritePenaltyUsd = Double(cold) * (actual.cacheWrite - actual.cacheRead) / 1_000_000
+    }
+}
+
+public struct CacheBustWarning: Sendable, Equatable {
+    public let contextTokens: Int
+    /// At least this much API value to write the context again. Nil without a known price.
+    public let coldWriteUsd: Double?
 }
 
 public struct QuotaOverflowAlert: Sendable, Equatable {
     public let provider: AgentProvider
     public let windowLabel: String
-    public let utilization: Double
-    public let resetsAt: Date?
-    public let recommendedTargetProvider: AgentProvider
-    public let canUseConsoleCredits: Bool
-    public let message: String
-}
-
-/// Honest counterfactual savings receipt per turn/session — explicitly subtracts cold-write penalties
-/// and never claims "cash saved" on flat-rate subscriptions.
-public struct CounterfactualSavingsReceipt: Sendable, Equatable {
-    public let actualApiEquivalentUsd: Double
-    public let flagshipCounterfactualUsd: Double
-    public let coldWritePenaltyUsd: Double
-    public let netApiEquivalentSavedUsd: Double
-    public let cacheHitRatio: Double
-
-    public var isNetPositive: Bool {
-        netApiEquivalentSavedUsd > 0
-    }
+    public let window: QuotaWindow
+    /// Nil when the other provider is just as short of quota.
+    public let alternative: AgentProvider?
 }
 
 public enum QuotaPolicyEngine {
     public static let warmContextThresholdTokens = 30_000
-    public static let promptCacheTTLSeconds: TimeInterval = 300.0
-    public static let overflowThreshold: Double = 0.80
+    /// Claude Code asks for one-hour cache entries on subscriptions, so only trust a cache to be gone after that.
+    public static let promptCacheLifetime: TimeInterval = 3600
+    public static let overflowThreshold = 0.8
 
-    /// Evaluates whether a user-initiated mid-thread model or effort switch will bust a warm KV cache.
-    /// Tarmac NEVER auto-switches silently; this produces a transparent HUD warning.
-    public static func assessMidThreadSwitch(
-        currentModel: String,
-        targetModel: String,
-        currentEffort: String,
-        targetEffort: String,
-        contextTokens: Int,
-        idleSeconds: TimeInterval
-    ) -> CacheSwitchAssessment {
-        guard currentModel != targetModel || currentEffort != targetEffort else {
-            return .safe(reason: "Model and effort unchanged.")
-        }
-
-        if idleSeconds >= promptCacheTTLSeconds {
-            return .safe(
-                reason: "Prompt cache expired after \(Int(idleSeconds))s idle; switching now incurs no extra cache penalty."
-            )
-        }
-
-        if contextTokens <= warmContextThresholdTokens {
-            return .safe(reason: "Context (\(contextTokens) tokens) is below the 30K warm-cache threshold.")
-        }
-
-        let targetRate = ModelRateCard.rateCard(forModel: targetModel, totalPromptTokens: contextTokens)
-        let coldWriteUsd = (Double(contextTokens) / 1_000_000.0) * targetRate.cacheWrite5mPerMTok
-        return .cacheBustWarning(
-            estimatedColdWriteUsd: coldWriteUsd,
-            contextTokens: contextTokens,
-            idleSeconds: idleSeconds,
-            recommendedAction: "Generate <=5K-token HANDOFF.md and start a fresh Execute session instead."
+    /// Warns before a model or effort switch that makes the provider read a large context again.
+    public static func switchWarning(
+        for session: SessionRecord, model: String, effort: String, now: Date = Date()
+    ) -> CacheBustWarning? {
+        guard session.model != model || session.effortLevel != effort,
+              session.contextTokens > warmContextThresholdTokens,
+              now.timeIntervalSince(session.updatedAt) < promptCacheLifetime
+        else { return nil }
+        return CacheBustWarning(
+            contextTokens: session.contextTokens,
+            coldWriteUsd: ModelRateCard.rates(forModel: model, promptTokens: session.contextTokens)
+                .map { Double(session.contextTokens) * $0.cacheWrite / 1_000_000 }
         )
     }
 
-    /// Checks whether 5-hour or 7-day quota crossed the 80% clean-boundary overflow threshold.
-    public static func evaluateOverflowAlert(
-        for snapshot: QuotaSnapshotRecord?,
-        consoleCreditsConfigured: Bool
+    /// The fullest window that crossed 80% and has not reset yet.
+    public static func overflowAlert(
+        claude: QuotaSnapshotRecord?, codex: QuotaSnapshotRecord?, now: Date = Date()
     ) -> QuotaOverflowAlert? {
-        guard let snapshot else { return nil }
-        let opposite: AgentProvider = (snapshot.provider == .claude) ? .codex : .claude
-        let canHarvest = (snapshot.provider == .claude) && consoleCreditsConfigured
-
-        if let fiveHour = snapshot.fiveHourUtilization, fiveHour >= overflowThreshold {
-            let pct = Int((fiveHour * 100).rounded())
-            return QuotaOverflowAlert(
-                provider: snapshot.provider,
-                windowLabel: "5h",
-                utilization: fiveHour,
-                resetsAt: snapshot.resetsAt,
-                recommendedTargetProvider: opposite,
-                canUseConsoleCredits: canHarvest,
-                message: "\(snapshot.provider.rawValue.capitalized) 5h quota at \(pct)%. Emit HANDOFF.md and continue on \(opposite.rawValue.capitalized)\(canHarvest ? " or expiring $100 Console API credits" : "")."
-            )
+        func fullest(_ snapshot: QuotaSnapshotRecord?) -> (label: String, window: QuotaWindow)? {
+            [("5h", snapshot?.fiveHourWindow(at: now)), ("weekly", snapshot?.sevenDayWindow(at: now))]
+                .compactMap { label, window in window.map { (label, $0) } }
+                .filter { $0.1.utilization >= overflowThreshold }
+                .max { $0.1.utilization < $1.1.utilization }
         }
-
-        if let sevenDay = snapshot.sevenDayUtilization, sevenDay >= overflowThreshold {
-            let pct = Int((sevenDay * 100).rounded())
-            return QuotaOverflowAlert(
-                provider: snapshot.provider,
-                windowLabel: "7d",
-                utilization: sevenDay,
-                resetsAt: snapshot.resetsAt,
-                recommendedTargetProvider: opposite,
-                canUseConsoleCredits: canHarvest,
-                message: "\(snapshot.provider.rawValue.capitalized) weekly quota at \(pct)%. Emit HANDOFF.md and continue on \(opposite.rawValue.capitalized)\(canHarvest ? " or expiring $100 Console API credits" : "")."
-            )
-        }
-
-        return nil
-    }
-
-    /// Computes an auditable counterfactual receipt comparing actual turns against an all-flagship
-    /// baseline, explicitly including cold-cache write penalties in actual cost.
-    public static func computeSavingsReceipt(
-        actualModel: String,
-        flagshipModel: String = "claude-opus-4-6",
-        inputTokens: Int,
-        cacheReadTokens: Int,
-        cacheWriteTokens: Int,
-        outputTokens: Int
-    ) -> CounterfactualSavingsReceipt {
-        let totalPrompt = inputTokens + cacheReadTokens + cacheWriteTokens
-        let actualRate = ModelRateCard.rateCard(forModel: actualModel, totalPromptTokens: totalPrompt)
-        let flagshipRate = ModelRateCard.rateCard(forModel: flagshipModel, totalPromptTokens: totalPrompt)
-
-        let actualUsd = actualRate.turnCostUsd(
-            inputTokens: inputTokens,
-            cacheReadTokens: cacheReadTokens,
-            cacheWriteTokens: cacheWriteTokens,
-            outputTokens: outputTokens
-        )
-        // Counterfactual assumes staying warm on flagship (cache reads instead of cold writes where applicable)
-        let flagshipWarmUsd = flagshipRate.turnCostUsd(
-            inputTokens: inputTokens,
-            cacheReadTokens: cacheReadTokens + cacheWriteTokens,
-            cacheWriteTokens: 0,
-            outputTokens: outputTokens
-        )
-        let coldWritePenaltyUsd = (Double(cacheWriteTokens) / 1_000_000.0) * actualRate.cacheWrite5mPerMTok
-        let netSaved = flagshipWarmUsd - actualUsd
-        let hitRatio = totalPrompt > 0 ? Double(cacheReadTokens) / Double(totalPrompt) : 0
-
-        return CounterfactualSavingsReceipt(
-            actualApiEquivalentUsd: actualUsd,
-            flagshipCounterfactualUsd: flagshipWarmUsd,
-            coldWritePenaltyUsd: coldWritePenaltyUsd,
-            netApiEquivalentSavedUsd: netSaved,
-            cacheHitRatio: hitRatio
+        let full = [(AgentProvider.claude, fullest(claude)), (.codex, fullest(codex))]
+            .compactMap { provider, window in window.map { (provider, $0) } }
+        guard let worst = full.max(by: { $0.1.window.utilization < $1.1.window.utilization }) else { return nil }
+        return QuotaOverflowAlert(
+            provider: worst.0,
+            windowLabel: worst.1.label,
+            window: worst.1.window,
+            alternative: full.count == 1 ? worst.0.opposite : nil
         )
     }
 }

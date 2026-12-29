@@ -21,6 +21,7 @@ public struct LaunchSessionRequest: Sendable {
     public var effortLevel: String
     public var nativeSessionId: String?
     public var usesApiCreditOverflow: Bool
+    public var isReadOnly: Bool
     public var extraEnvironment: [String: String]
 
     public init(
@@ -32,6 +33,7 @@ public struct LaunchSessionRequest: Sendable {
         effortLevel: String = "medium",
         nativeSessionId: String? = nil,
         usesApiCreditOverflow: Bool = false,
+        isReadOnly: Bool = false,
         extraEnvironment: [String: String] = [:]
     ) {
         self.sessionId = sessionId
@@ -42,6 +44,7 @@ public struct LaunchSessionRequest: Sendable {
         self.effortLevel = effortLevel
         self.nativeSessionId = nativeSessionId
         self.usesApiCreditOverflow = usesApiCreditOverflow
+        self.isReadOnly = isReadOnly
         self.extraEnvironment = extraEnvironment
     }
 }

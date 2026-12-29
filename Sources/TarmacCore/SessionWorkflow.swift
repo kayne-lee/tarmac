@@ -5,11 +5,21 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
     case notFound
     case worktreeRemoved
     case settled
+    case turnInProgress
+    case noPlan
+    case noHandoff
+    case nothingToReview
+    case consoleCreditUsedUp
 
     public var errorDescription: String? {
         switch self {
         case .notFound: return "This session no longer exists"
         case .worktreeRemoved: return "This session's worktree was removed. Start a new session to continue."
+        case .turnInProgress: return "Wait for the current turn to finish, or stop it, first"
+        case .noPlan: return "Plan something in this session first"
+        case .noHandoff: return "The agent did not write a handoff. Answer it in the chat, then try again."
+        case .nothingToReview: return "This session has no changes to review"
+        case .consoleCreditUsedUp: return "This month's Console credit is used up. More prompts would cost real money."
         case .settled: return "This session is settled. Start a new session to continue."
         }
     }
@@ -17,9 +27,9 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
 
 /// Creates and settles sessions together with their worktrees.
 public struct SessionWorkflow: Sendable {
-    private let database: TarmacDatabase
-    private let supervisor: any SessionSupervisor
-    private let sandbox: WorktreeSandbox
+    let database: TarmacDatabase
+    let supervisor: any SessionSupervisor
+    let sandbox: WorktreeSandbox
 
     public init(database: TarmacDatabase, supervisor: any SessionSupervisor, sandbox: WorktreeSandbox? = nil) {
         self.database = database
@@ -66,14 +76,16 @@ public struct SessionWorkflow: Sendable {
         provider: AgentProvider,
         model: String,
         effortLevel: String,
-        usesWorktree: Bool
+        usesWorktree: Bool,
+        usesConsoleCredits: Bool = false
     ) async throws -> SessionRecord {
         var session = SessionRecord(
             projectId: project.id,
             title: title,
             provider: provider,
             model: model,
-            effortLevel: effortLevel
+            effortLevel: effortLevel,
+            usesApiCreditOverflow: usesConsoleCredits && provider == .claude
         )
         if usesWorktree {
             // The suffix keeps a repeated title from continuing an old branch.
@@ -124,7 +136,7 @@ public struct SessionWorkflow: Sendable {
     }
 
     /// git and setup scripts can take minutes; keep them off the cooperative thread pool.
-    private static func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    static func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(with: Result(catching: work))
@@ -161,6 +173,7 @@ extension TarmacDatabase {
                 effortLevel: session.effortLevel,
                 nativeSessionId: session.nativeSessionId,
                 usesApiCreditOverflow: session.usesApiCreditOverflow,
+                isReadOnly: session.isReadOnly,
                 extraEnvironment: environment
             )
         }

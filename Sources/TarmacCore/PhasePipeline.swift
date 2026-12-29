@@ -1,187 +1,157 @@
 import Foundation
+import GRDB
 
-/// Structured `<50`-line, `<=5K`-token `HANDOFF.md` emitted at clean phase boundaries
-/// (`Plan -> HANDOFF.md -> Execute` and `Cmd+Shift+R` Cross-Model Review).
-public struct HandoffDocument: Sendable, Equatable {
+/// The short summary that carries a plan into a fresh session instead of its whole transcript.
+public enum HandoffDocument {
     public static let maxLines = 50
-    public static let maxEstimatedTokens = 5_000
+    public static let maxTokens = 5_000
+    public static let relativePath = ".tarmac/HANDOFF.md"
 
-    public var goal: String
-    public var done: [String]
-    public var left: [String]
-    public var check: String
-    public var watchOut: [String]
-    public var next: String
-    public var targetFiles: [String]
+    /// The agent answers in chat and Tarmac writes the file, so this works for read-only sessions too.
+    public static let request = """
+        Write a handoff for a fresh session that will carry out this plan and cannot see our conversation. \
+        Do not change any files. Reply with only the Markdown document, at most \(maxLines) lines, with exactly these \
+        sections: # HANDOFF, ## Goal, ## Done, ## Left, ## Check (the command that proves it works), ## Watch out, \
+        ## Target Files, ## Next (the first concrete step).
+        """
 
-    public init(
-        goal: String,
-        done: [String] = [],
-        left: [String] = [],
-        check: String = "swift build && swift test",
-        watchOut: [String] = [],
-        next: String,
-        targetFiles: [String] = []
-    ) {
-        self.goal = goal
-        self.done = done
-        self.left = left
-        self.check = check
-        self.watchOut = watchOut
-        self.next = next
-        self.targetFiles = targetFiles
+    /// Shortens the agent's reply to the limits. Nil when it is not a handoff, for example a question.
+    public static func bounded(_ reply: String) -> String? {
+        let text = reply.replacing("\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = text.range(of: "# HANDOFF"), let next = text.range(of: "\n## Next", options: .backwards),
+              start.upperBound <= next.lowerBound
+        else { return nil }
+        // A token is rarely shorter than three bytes.
+        let maxBytes = maxTokens * 3
+        // `## Next` tells the new session where to begin, so it is kept and the rest makes room.
+        let tail = clip(String(text[next.lowerBound...].dropFirst()), lines: maxLines / 2, bytes: maxBytes / 2)
+        let tailLines = tail.split(separator: "\n", omittingEmptySubsequences: false).count
+        let head = clip(
+            String(text[start.lowerBound..<next.lowerBound]), lines: maxLines - tailLines, bytes: maxBytes - tail.utf8.count - 2
+        )
+        return head + "\n" + tail + "\n"
     }
 
-    public func renderMarkdown() -> String {
-        var lines: [String] = [
-            "# HANDOFF",
-            "## Goal",
-            goal,
-            "## Done"
-        ]
-        lines += done.isEmpty ? ["- None yet"] : done.map { "- \($0)" }
-        lines.append("## Left")
-        lines += left.isEmpty ? ["- Execute plan below"] : left.map { "- \($0)" }
-        lines.append("## Check")
-        lines.append("`\(check)`")
-        if !watchOut.isEmpty {
-            lines.append("## Watch out")
-            lines += watchOut.map { "- \($0)" }
-        }
-        if !targetFiles.isEmpty {
-            lines.append("## Target Files")
-            lines += targetFiles.map { "- `\($0)`" }
-        }
-        lines.append("## Next")
-        lines.append(next)
-
-        // Enforce strict <= 50 line budget and <= 5K estimated token budget (~4 chars/token).
-        let boundedLines = Array(lines.prefix(Self.maxLines))
-        let rendered = boundedLines.joined(separator: "\n") + "\n"
-        let maxChars = Self.maxEstimatedTokens * 4
-        if rendered.count > maxChars {
-            return String(rendered.prefix(maxChars)) + "\n"
-        }
-        return rendered
-    }
-
-    public var estimatedTokens: Int {
-        max(1, renderMarkdown().count / 4)
-    }
-
-    @discardableResult
-    public func write(toWorktreePath worktreePath: String) throws -> String {
-        let dir = URL(fileURLWithPath: worktreePath).appendingPathComponent(".tarmac", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileURL = dir.appendingPathComponent("HANDOFF.md")
-        try renderMarkdown().write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL.path
+    private static func clip(_ text: String, lines: Int, bytes: Int) -> String {
+        let note = "(shortened)"
+        var kept = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard kept.count > lines || text.utf8.count > bytes else { return text }
+        kept = Array(kept.prefix(lines - 1))
+        while kept.count > 1, kept.reduce(0, { $0 + $1.utf8.count + 1 }) > bytes - note.utf8.count { kept.removeLast() }
+        // A single line can be too long on its own.
+        while kept[0].utf8.count > bytes - note.utf8.count - 1 { kept[0].removeLast(max(1, kept[0].count / 10)) }
+        return (kept + [note]).joined(separator: "\n")
     }
 }
 
-/// Builds clean-boundary Phase Pipeline & Cross-Model Review (`Cmd+Shift+R`) launch requests.
-public enum PhasePipelineEngine {
-    /// 1-click `Plan -> HANDOFF.md -> Fresh Execute` transition.
-    /// Always starts a brand-new session (`nativeSessionId = nil`) to avoid mid-thread cache thrash.
-    public static func buildExecuteRequest(
-        fromPlanSession planSession: SessionRecord,
-        newSessionId: String = UUID().uuidString,
-        workingDirectory: String,
-        handoffFilePath: String,
-        targetProvider: AgentProvider? = nil,
-        targetModel: String? = nil,
-        targetEffort: String = "medium",
-        usesApiCreditOverflow: Bool = false
-    ) -> LaunchSessionRequest {
-        let provider = targetProvider ?? planSession.provider
-        let model = targetModel ?? (provider == .claude ? "claude-sonnet-4-6" : "gpt-5.4")
-        return LaunchSessionRequest(
-            sessionId: newSessionId,
-            projectId: planSession.projectId,
-            workingDirectory: workingDirectory,
-            provider: provider,
-            model: model,
-            effortLevel: targetEffort,
-            nativeSessionId: nil,
-            usesApiCreditOverflow: usesApiCreditOverflow,
-            extraEnvironment: [
-                "TARMAC_PHASE": "execute",
-                "TARMAC_HANDOFF_PATH": handoffFilePath
-            ]
+/// A session that is stored but has not been given its first prompt.
+public struct PreparedSession: Sendable {
+    public let session: SessionRecord
+    public let prompt: String
+}
+
+extension SessionWorkflow {
+    static let maxReviewDiffBytes = 200_000
+
+    /// Prepares a fresh session in the same worktree that carries out the handoff the agent just wrote.
+    public func prepareExecution(
+        of sessionId: String, provider: AgentProvider, model: String, effortLevel: String, usesConsoleCredits: Bool
+    ) async throws -> PreparedSession {
+        let (source, request) = try idleSource(sessionId)
+        guard let reply = try database.fetchMessages(sessionId: sessionId).last, reply.role == "assistant",
+              let handoff = HandoffDocument.bounded(reply.content)
+        else { throw SessionWorkflowError.noHandoff }
+        let file = URL(fileURLWithPath: request.workingDirectory).appendingPathComponent(HandoffDocument.relativePath)
+        let root = try database.fetchProjects().first { $0.id == source.projectId }?.rootPath ?? request.workingDirectory
+        try await Self.runBlocking { [sandbox] in
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try handoff.write(to: file, atomically: true, encoding: .utf8)
+            // Projects without git have nothing to hide it from.
+            try? sandbox.excludeFromGit([".tarmac"], projectRoot: root)
+        }
+        return try insert(
+            SessionRecord(
+                projectId: source.projectId, worktreeId: source.worktreeId, title: "Execute: \(source.title)",
+                provider: provider, model: model, effortLevel: effortLevel,
+                usesApiCreditOverflow: usesConsoleCredits && provider == .claude
+            ),
+            prompt: "Read \(HandoffDocument.relativePath) and carry it out, starting with its Next section. Run its Check before you finish."
         )
     }
 
-    /// 1-chord `Cmd+Shift+R` Cross-Model Review spawning a read-only reviewer on the opposite provider
-    /// (`Claude <-> Codex`).
-    public static func buildCrossModelReviewRequest(
-        fromSession sourceSession: SessionRecord,
-        newSessionId: String = UUID().uuidString,
-        workingDirectory: String,
-        usesApiCreditOverflow: Bool = false
-    ) -> LaunchSessionRequest {
-        let reviewProvider: AgentProvider = (sourceSession.provider == .claude) ? .codex : .claude
-        let reviewModel = (reviewProvider == .claude) ? "claude-opus-4-6" : "gpt-5.4"
-        return LaunchSessionRequest(
-            sessionId: newSessionId,
-            projectId: sourceSession.projectId,
-            workingDirectory: workingDirectory,
-            provider: reviewProvider,
-            model: reviewModel,
-            effortLevel: "high",
-            nativeSessionId: nil,
-            usesApiCreditOverflow: usesApiCreditOverflow && reviewProvider == .claude,
-            extraEnvironment: [
-                "TARMAC_PHASE": "cross_review",
-                "TARMAC_REVIEW_MODE": "read_only",
-                "TARMAC_SOURCE_SESSION_ID": sourceSession.id
-            ]
+    /// Prepares a reviewer from the other provider. It can read the worktree but not change it.
+    public func prepareReview(of sessionId: String) async throws -> PreparedSession {
+        let (source, request) = try idleSource(sessionId)
+        let root = try database.fetchProjects().first { $0.id == source.projectId }?.rootPath ?? request.workingDirectory
+        let diff = try await Self.runBlocking {
+            try WorktreeDiff.text(directory: request.workingDirectory, projectRoot: root)
+        }
+        guard !diff.isEmpty else { throw SessionWorkflowError.nothingToReview }
+        let isCut = diff.utf8.count > Self.maxReviewDiffBytes
+        let shown = isCut ? String(decoding: diff.utf8.prefix(Self.maxReviewDiffBytes), as: UTF8.self) : diff
+        return try insert(
+            SessionRecord(
+                projectId: source.projectId, worktreeId: source.worktreeId, title: "Review: \(source.title)",
+                provider: source.provider.opposite, model: "", effortLevel: "high", isReadOnly: true
+            ),
+            prompt: """
+                Review the changes below, made by another agent for the task "\(source.title)". You are read-only: read any \
+                file in this directory for context, but do not try to change anything. Report real problems only \
+                (correctness, security, data loss, missing tests), each with file:line, what goes wrong and a fix, \
+                most serious first. End with "merge" or "fix first".\(isCut ? " The diff is too long and was cut; read the remaining files yourself." : "")
+
+                \(shown)
+                """
         )
+    }
+
+    /// Changes model or effort for the next prompt. The caller has shown `QuotaPolicyEngine.switchWarning`.
+    public func switchModel(of sessionId: String, model: String, effortLevel: String) async throws {
+        let (source, _) = try idleSource(sessionId)
+        guard source.model != model || source.effortLevel != effortLevel else { return }
+        let isWarm = Date().timeIntervalSince(source.updatedAt) < QuotaPolicyEngine.promptCacheLifetime
+        await supervisor.terminate(sessionId: sessionId)
+        try database.updateSession(id: sessionId) {
+            $0.model = model
+            $0.effortLevel = effortLevel
+            // The next turn's receipt charges the switch for this.
+            if isWarm { $0.coldTokens = $0.contextTokens }
+        }
+    }
+
+    private func idleSource(_ sessionId: String) throws -> (SessionRecord, LaunchSessionRequest) {
+        guard let source = try database.fetchSession(id: sessionId) else { throw SessionWorkflowError.notFound }
+        guard source.status != .running, source.status != .waitingApproval else { throw SessionWorkflowError.turnInProgress }
+        return (source, try database.launchRequest(sessionId: sessionId))
+    }
+
+    private func insert(_ session: SessionRecord, prompt: String) throws -> PreparedSession {
+        try database.upsertSession(session)
+        return PreparedSession(session: session, prompt: prompt)
     }
 }
 
-/// Opt-in tracker & headless request builder for harvesting Claude Max's expiring $100/mo Console API credits.
-public struct ConsoleCreditHarvester: Sendable, Equatable {
-    public let monthlyCreditBudgetUsd: Double
-    public private(set) var spentThisCycleUsd: Double
+/// The monthly Console API credit that comes with Claude Max and expires unused.
+public enum ConsoleCredits {
+    public static let monthlyBudgetUsd = 100.0
+}
 
-    public init(monthlyCreditBudgetUsd: Double = 100.0, spentThisCycleUsd: Double = 0.0) {
-        self.monthlyCreditBudgetUsd = monthlyCreditBudgetUsd
-        self.spentThisCycleUsd = spentThisCycleUsd
+extension TarmacDatabase {
+    // shortcut: counts only what Tarmac itself spent, per calendar month. Read the Console's own usage
+    // report once the key may do that.
+    public func consoleSpendUsd(inMonthOf date: Date = Date()) throws -> Double {
+        let start = Calendar.current.dateInterval(of: .month, for: date)?.start ?? date
+        return try pool.read { db in
+            try Double.fetchOne(db, sql: """
+                SELECT SUM(costUsd) FROM messages JOIN sessions ON sessions.id = messages.sessionId
+                WHERE sessions.usesApiCreditOverflow AND messages.createdAt >= ?
+                """, arguments: [start]) ?? 0
+        }
     }
 
-    public var remainingCreditsUsd: Double {
-        max(0, monthlyCreditBudgetUsd - spentThisCycleUsd)
-    }
-
-    public var utilizationFraction: Double {
-        guard monthlyCreditBudgetUsd > 0 else { return 0 }
-        return min(1.0, spentThisCycleUsd / monthlyCreditBudgetUsd)
-    }
-
-    public mutating func recordSpend(usd: Double) {
-        guard usd > 0 else { return }
-        spentThisCycleUsd += usd
-    }
-
-    /// Builds a headless `claude -p` request backed by Keychain `ANTHROPIC_API_KEY` overflow.
-    public func buildHeadlessHarvestRequest(
-        projectId: String,
-        workingDirectory: String,
-        model: String = "claude-sonnet-4-6",
-        effortLevel: String = "medium"
-    ) -> LaunchSessionRequest {
-        LaunchSessionRequest(
-            sessionId: UUID().uuidString,
-            projectId: projectId,
-            workingDirectory: workingDirectory,
-            provider: .claude,
-            model: model,
-            effortLevel: effortLevel,
-            nativeSessionId: nil,
-            usesApiCreditOverflow: true,
-            extraEnvironment: [
-                "TARMAC_CONSOLE_CREDIT_HARVEST": "1"
-            ]
-        )
+    /// Past the credit the key would bill real money, which nobody opted into.
+    func requireConsoleCredit(for session: SessionRecord) throws {
+        guard session.usesApiCreditOverflow, try consoleSpendUsd() >= ConsoleCredits.monthlyBudgetUsd else { return }
+        throw SessionWorkflowError.consoleCreditUsedUp
     }
 }

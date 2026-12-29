@@ -160,8 +160,12 @@ public actor ClaudeStreamDriver {
         guard active[sessionId]?.process === process, let parsed = ClaudeStreamParser.parseLine(line) else { return }
 
         switch parsed {
-        case let .systemInit(nativeId, _):
-            try? database?.updateSession(id: sessionId) { $0.nativeSessionId = nativeId }
+        case let .systemInit(nativeId, model):
+            // Keeping the resolved model stops a changed CLI default from switching a warm session.
+            try? database?.updateSession(id: sessionId) {
+                $0.nativeSessionId = nativeId
+                if let model, !model.isEmpty { $0.model = model }
+            }
 
         case let .messageStart(contextTokens):
             if contextTokens > 0 {
@@ -220,7 +224,11 @@ public actor ClaudeStreamDriver {
             active[sessionId]?.reportedCostUsd = result.costUsd
             active[sessionId]?.turnText = ""
             active[sessionId]?.isInterrupted = false
-            try? database?.updateSession(id: sessionId) { $0.nativeCostUsd = result.costUsd }
+            let session = try? database?.fetchSession(id: sessionId)
+            try? database?.updateSession(id: sessionId) {
+                $0.nativeCostUsd = result.costUsd
+                $0.coldTokens = 0
+            }
 
             let text = entry?.turnText.isEmpty == false ? entry!.turnText : result.resultText
             if !text.isEmpty || result.outputTokens > 0 {
@@ -232,7 +240,9 @@ public actor ClaudeStreamDriver {
                     cacheReadTokens: result.cacheReadTokens,
                     cacheWriteTokens: result.cacheWriteTokens,
                     outputTokens: result.outputTokens,
-                    costUsd: costUsd
+                    costUsd: costUsd,
+                    model: session?.model ?? "",
+                    coldWriteTokens: min(session?.coldTokens ?? 0, result.cacheWriteTokens)
                 ))
             }
             eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: costUsd, failed: result.isError && entry?.isInterrupted != true))

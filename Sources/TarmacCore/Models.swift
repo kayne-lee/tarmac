@@ -4,6 +4,8 @@ import GRDB
 public enum AgentProvider: String, Codable, Sendable, CaseIterable, DatabaseValueConvertible {
     case claude
     case codex
+
+    public var opposite: AgentProvider { self == .claude ? .codex : .claude }
 }
 
 public enum AttentionBucket: String, Codable, Sendable, CaseIterable, DatabaseValueConvertible {
@@ -130,6 +132,10 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var contextTokens: Int
     /// The CLI's own running cost total, which it restores on resume. Nil when unknown.
     public var nativeCostUsd: Double?
+    /// The agent may read files but not change them.
+    public var isReadOnly: Bool
+    /// Context that a model or effort switch made the next turn write to the cache again.
+    public var coldTokens: Int
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -147,6 +153,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         usesApiCreditOverflow: Bool = false,
         contextTokens: Int = 0,
         nativeCostUsd: Double? = nil,
+        isReadOnly: Bool = false,
+        coldTokens: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -163,6 +171,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.usesApiCreditOverflow = usesApiCreditOverflow
         self.contextTokens = contextTokens
         self.nativeCostUsd = nativeCostUsd
+        self.isReadOnly = isReadOnly
+        self.coldTokens = coldTokens
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -180,6 +190,9 @@ public struct MessageRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var cacheWriteTokens: Int
     public var outputTokens: Int
     public var costUsd: Double
+    public var model: String
+    /// The part of `cacheWriteTokens` caused by a model or effort switch.
+    public var coldWriteTokens: Int
     public var createdAt: Date
 
     public init(
@@ -192,6 +205,8 @@ public struct MessageRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         cacheWriteTokens: Int = 0,
         outputTokens: Int = 0,
         costUsd: Double = 0,
+        model: String = "",
+        coldWriteTokens: Int = 0,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -203,6 +218,8 @@ public struct MessageRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.cacheWriteTokens = cacheWriteTokens
         self.outputTokens = outputTokens
         self.costUsd = costUsd
+        self.model = model
+        self.coldWriteTokens = coldWriteTokens
         self.createdAt = createdAt
     }
 }

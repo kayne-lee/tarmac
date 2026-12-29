@@ -55,6 +55,9 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     }
 
     public func sendPrompt(sessionId: String, prompt: String) async throws {
+        if let session = try database?.fetchSession(id: sessionId) {
+            try database?.requireConsoleCredit(for: session)
+        }
         if let database, await !isActive(sessionId: sessionId) {
             let request = try database.launchRequest(sessionId: sessionId)
             do {
