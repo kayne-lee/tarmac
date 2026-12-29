@@ -69,7 +69,8 @@ public actor CodexAppServerDriver {
         let threadId: String
         let effort: String
         var turnId: String?
-        var finishedTurnId: String?
+        /// From sending the prompt until `turn/started`. Codex refuses to interrupt before that.
+        var isTurnStarting = false
         var turnText = ""
         var lastItemId: String?
         var turnUsage = CodexTokenUsage()
@@ -90,6 +91,7 @@ public actor CodexAppServerDriver {
     /// Latest running total by thread id. Codex sends one before a resumed thread is in `threads`.
     private var totalUsage: [String: CodexTokenUsage] = [:]
     private var serverRequests: [String: ServerRequest] = [:]
+    private var turnStartWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     private let eventContinuation: AsyncStream<AgentSessionEvent>.Continuation
     public nonisolated let eventStream: AsyncStream<AgentSessionEvent>
@@ -178,22 +180,17 @@ public actor CodexAppServerDriver {
     public func sendPrompt(sessionId: String, prompt: String) async throws {
         let thread = try activeThread(sessionId)
         let rpcId = allocateRpcId()
-        let result = try await call(rpcId, CodexRpcCodec.encodeTurnStart(
-            id: rpcId,
-            threadId: thread.threadId,
-            prompt: prompt,
-            effort: thread.effort
-        ))
-        guard let turnId = Self.extractId(of: "turn", fromResultJson: result) else { return }
-        guard let current = threads[sessionId], current.threadId == thread.threadId else {
-            // Terminated while the turn was starting: do not leave it editing files.
-            let stopId = allocateRpcId()
-            _ = try? await call(stopId, CodexRpcCodec.encodeTurnInterrupt(id: stopId, threadId: thread.threadId, turnId: turnId))
-            throw CodexDriverError.threadNotMapped(sessionId)
-        }
-        // `turn/started` comes later, and an interrupt must work before it does.
-        if current.finishedTurnId != turnId {
-            threads[sessionId]?.turnId = turnId
+        threads[sessionId]?.isTurnStarting = thread.turnId == nil
+        do {
+            _ = try await call(rpcId, CodexRpcCodec.encodeTurnStart(
+                id: rpcId,
+                threadId: thread.threadId,
+                prompt: prompt,
+                effort: thread.effort
+            ))
+        } catch {
+            endTurnStart(sessionId: sessionId)
+            throw error
         }
     }
 
@@ -218,8 +215,10 @@ public actor CodexAppServerDriver {
 
     /// Stops the current turn, if there is one. The thread stays usable.
     public func interrupt(sessionId: String) async throws {
-        let thread = try activeThread(sessionId)
-        guard let turnId = thread.turnId else { return }
+        if try activeThread(sessionId).isTurnStarting {
+            await withCheckedContinuation { turnStartWaiters[sessionId, default: []].append($0) }
+        }
+        guard let thread = threads[sessionId], let turnId = thread.turnId else { return }
         let rpcId = allocateRpcId()
         _ = try await call(rpcId, CodexRpcCodec.encodeTurnInterrupt(id: rpcId, threadId: thread.threadId, turnId: turnId))
     }
@@ -248,6 +247,7 @@ public actor CodexAppServerDriver {
             try? database?.closeApprovals(sessionId: sessionId, as: .cancelled)
         }
         threads.removeAll()
+        for sessionId in Array(turnStartWaiters.keys) { endTurnStart(sessionId: sessionId) }
         failPendingWork()
     }
 
@@ -256,6 +256,11 @@ public actor CodexAppServerDriver {
     private func activeThread(_ sessionId: String) throws -> ActiveThread {
         guard let thread = threads[sessionId] else { throw CodexDriverError.threadNotMapped(sessionId) }
         return thread
+    }
+
+    private func endTurnStart(sessionId: String) {
+        threads[sessionId]?.isTurnStarting = false
+        turnStartWaiters.removeValue(forKey: sessionId)?.forEach { $0.resume() }
     }
 
     private func allocateRpcId() -> String {
@@ -363,6 +368,7 @@ public actor CodexAppServerDriver {
         case let .turnStarted(threadId, turnId):
             guard let sessionId = sessionId(forThread: threadId) else { return }
             threads[sessionId]?.turnId = turnId
+            endTurnStart(sessionId: sessionId)
 
         case let .tokenUsage(threadId, total, last):
             // Codex repeats an unchanged total, for example with new rate limits.
@@ -407,8 +413,8 @@ public actor CodexAppServerDriver {
         }
         threads[sessionId]?.turnText = ""
         threads[sessionId]?.turnUsage = CodexTokenUsage()
-        threads[sessionId]?.finishedTurnId = thread.turnId
         threads[sessionId]?.turnId = nil
+        endTurnStart(sessionId: sessionId)
         eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: 0, failed: status == "failed"))
     }
 

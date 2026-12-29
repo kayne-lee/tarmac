@@ -7,6 +7,7 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var sent: [String] = []
     private var starts = 0
+    private var hasStarted = false
     private var continuation: AsyncStream<String>.Continuation?
     private let answersInitialize: Bool
     private let holdsTurn: Bool
@@ -29,10 +30,16 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
         _ = lock.withLock { continuation }?.yield(line)
     }
 
+    func startTurn() {
+        lock.withLock { hasStarted = true }
+        emit(#"{"method":"turn/started","params":{"threadId":"codex-thr-1","turn":{"id":"turn-1"}}}"#)
+    }
+
     func close() {
         lock.withLock { continuation }?.finish()
     }
 
+    private var hasStartedTurn: Bool { lock.withLock { hasStarted } }
     var startCount: Int { lock.withLock { starts } }
     var recordedMessages: [String] { lock.withLock { sent } }
 
@@ -54,12 +61,14 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
             emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"old","tokenUsage":{"total":{"inputTokens":8000,"cachedInputTokens":0,"outputTokens":90},"last":{"inputTokens":8000,"outputTokens":90}}}}"#)
         case "thread/list":
             reply(#"{"data":[{"id":"codex-thr-1"},{"id":"codex-thr-2"}]}"#)
+        case "turn/interrupt" where !hasStartedTurn:
+            emit(#"{"id":"\#(id)","error":{"code":-32600,"message":"no active turn to interrupt"}}"#)
         case "turn/interrupt", "thread/unsubscribe":
             reply("{}")
         case "turn/start":
             reply(#"{"turn":{"id":"turn-1"}}"#)
             guard !holdsTurn else { return }
-            emit(#"{"method":"turn/started","params":{"threadId":"codex-thr-1","turn":{"id":"turn-1"}}}"#)
+            startTurn()
             emit(#"{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thr-1","command":"swift test"}}"#)
             emit(#"{"id":1,"method":"item/tool/requestUserInput","params":{"threadId":"codex-thr-1"}}"#)
             emit(#"{"id":2,"method":"item/permissions/requestApproval","params":{"threadId":"codex-thr-1","permissions":{"network":{"enabled":true}}}}"#)
@@ -148,7 +157,11 @@ struct CodexAppServerDriverTests {
             try await driver.launchSession(resume)
             await #expect(throws: CodexDriverError.self) { try await driver.launchSession(resume) }
             try await driver.sendPrompt(sessionId: "s", prompt: "go")
-            try await driver.interrupt(sessionId: "s")
+            // Codex announces the turn only after answering; a stop in between has to wait for it.
+            let stop = Task { try await driver.interrupt(sessionId: "s") }
+            try await Task.sleep(for: .milliseconds(50))
+            transport.startTurn()
+            try await stop.value
             #expect(transport.recordedMessages.last?.contains(#""turnId":"turn-1""#) == true)
 
             transport.emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":9000,"cachedInputTokens":0,"outputTokens":95},"last":{"inputTokens":1000,"outputTokens":5}}}}"#)
@@ -159,6 +172,16 @@ struct CodexAppServerDriverTests {
                 break
             }
             #expect(try db.fetchMessages(sessionId: "s").last?.inputTokens == 1000)
+
+            // Ending the session just after a prompt stops that turn before letting go of the thread.
+            try await driver.sendPrompt(sessionId: "s", prompt: "again")
+            let end = Task { await driver.terminate(sessionId: "s") }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(await driver.isActive(sessionId: "s"))
+            transport.startTurn()
+            await end.value
+            #expect(transport.recordedMessages.suffix(2).first?.contains("interrupt") == true)
+            #expect(transport.recordedMessages.last?.contains("unsubscribe") == true)
         }
     }
 
