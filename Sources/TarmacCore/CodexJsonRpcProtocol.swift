@@ -7,19 +7,61 @@ public enum CodexApprovalDecision: String, Sendable, Equatable {
     case cancel
 }
 
+/// A JSON-RPC id. Codex sends integers and ignores replies whose id has another JSON type.
+public enum CodexRpcId: Sendable, Equatable, CustomStringConvertible {
+    case int(Int)
+    case string(String)
+
+    init?(_ raw: Any?) {
+        switch raw {
+        case let value as String: self = .string(value)
+        case let value as Int: self = .int(value)
+        default: return nil
+        }
+    }
+
+    var jsonValue: Any {
+        switch self {
+        case let .int(value): return value
+        case let .string(value): return value
+        }
+    }
+
+    public var description: String {
+        switch self {
+        case let .int(value): return String(value)
+        case let .string(value): return value
+        }
+    }
+}
+
 public enum CodexServerMessage: Sendable, Equatable {
     case response(id: String, resultJson: String?, errorMessage: String?)
     case approvalRequest(
-        id: String,
+        id: CodexRpcId,
         method: String,
         threadId: String?,
         toolName: String,
         summary: String,
         rawParamsJson: String
     )
-    case textDelta(threadId: String?, delta: String)
-    case turnCompleted(threadId: String?, status: String)
+    /// A server request Tarmac has no UI for. It still needs a reply, or the turn hangs.
+    case unsupportedRequest(id: CodexRpcId, method: String)
+    /// The server no longer waits for an answer to this request.
+    case requestResolved(threadId: String?, requestId: CodexRpcId)
+    case textDelta(threadId: String?, itemId: String?, delta: String)
+    case turnStarted(threadId: String?, turnId: String)
+    case turnCompleted(threadId: String?, status: String, errorMessage: String?)
+    case tokenUsage(threadId: String?, contextTokens: Int, total: CodexTokenUsage)
+    case rateLimits(QuotaSnapshotRecord)
     case notification(method: String)
+}
+
+public struct CodexTokenUsage: Sendable, Equatable {
+    /// Includes cached tokens.
+    public var inputTokens = 0
+    public var cachedInputTokens = 0
+    public var outputTokens = 0
 }
 
 public struct CodexRolloutMetrics: Sendable, Equatable {
@@ -98,11 +140,10 @@ public enum CodexRpcCodec {
         id: String,
         cwd: String,
         model: String,
-        effort: String
+        environment: [String: String] = [:]
     ) throws -> Data {
-        var params: [String: Any] = ["cwd": cwd]
+        var params: [String: Any] = ["cwd": cwd, "config": shellConfig(environment)]
         if !model.isEmpty { params["model"] = model }
-        if !effort.isEmpty { params["effort"] = effort }
         return try encodeRequest(id: id, method: "thread/start", params: params)
     }
 
@@ -111,15 +152,29 @@ public enum CodexRpcCodec {
         threadId: String,
         cwd: String,
         model: String,
-        effort: String
+        environment: [String: String] = [:]
     ) throws -> Data {
         var params: [String: Any] = [
             "threadId": threadId,
-            "cwd": cwd
+            "cwd": cwd,
+            "config": shellConfig(environment)
         ]
         if !model.isEmpty { params["model"] = model }
-        if !effort.isEmpty { params["effort"] = effort }
         return try encodeRequest(id: id, method: "thread/resume", params: params)
+    }
+
+    /// All threads share one app-server process, so per-worktree variables such as PORT_BASE go
+    /// through the thread's shell config instead of the process environment.
+    private static func shellConfig(_ environment: [String: String]) -> [String: Any] {
+        Dictionary(uniqueKeysWithValues: environment.map { ("shell_environment_policy.set.\($0.key)", $0.value) })
+    }
+
+    public static func encodeTurnInterrupt(id: String, threadId: String, turnId: String) throws -> Data {
+        try encodeRequest(id: id, method: "turn/interrupt", params: ["threadId": threadId, "turnId": turnId])
+    }
+
+    public static func encodeThreadUnsubscribe(id: String, threadId: String) throws -> Data {
+        try encodeRequest(id: id, method: "thread/unsubscribe", params: ["threadId": threadId])
     }
 
     public static func encodeThreadList(id: String) throws -> Data {
@@ -142,20 +197,31 @@ public enum CodexRpcCodec {
         return try encodeRequest(id: id, method: "turn/start", params: params)
     }
 
+    /// Permission requests are answered with the granted subset, all others with a decision.
     public static func encodeApprovalResponse(
-        id: String,
+        id: CodexRpcId,
+        method: String,
+        paramsJson: String,
         decision: CodexApprovalDecision
     ) throws -> Data {
-        let payload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": [
-                "decision": decision.rawValue
-            ]
-        ]
-        var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        data.append(0x0A)
-        return data
+        guard method == "item/permissions/requestApproval" else {
+            return try encodeReply(id: id, key: "result", value: ["decision": decision.rawValue])
+        }
+        let params = try JSONSerialization.jsonObject(with: Data(paramsJson.utf8)) as? [String: Any]
+        let isGranted = decision == .accept || decision == .acceptForSession
+        return try encodeReply(id: id, key: "result", value: [
+            "permissions": isGranted ? params?["permissions"] ?? [:] : [:],
+            "scope": decision == .acceptForSession ? "session" : "turn"
+        ])
+    }
+
+    public static func encodeErrorResponse(id: CodexRpcId, message: String) throws -> Data {
+        try encodeReply(id: id, key: "error", value: ["code": -32601, "message": message])
+    }
+
+    private static func encodeReply(id: CodexRpcId, key: String, value: [String: Any]) throws -> Data {
+        let payload: [String: Any] = ["jsonrpc": "2.0", "id": id.jsonValue, key: value]
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) + [0x0A]
     }
 
     public static func parseLine(_ line: String) -> CodexServerMessage? {
@@ -167,11 +233,11 @@ public enum CodexRpcCodec {
             return nil
         }
 
-        let idString = stringifyId(json["id"])
+        let rpcId = CodexRpcId(json["id"])
         let method = json["method"] as? String
 
         // 1. Server-initiated JSON-RPC request (has both id and method)
-        if let idString, let method {
+        if let rpcId, let method {
             let params = (json["params"] as? [String: Any]) ?? [:]
             if method.hasPrefix("item/") && method.hasSuffix("/requestApproval") {
                 let threadId = (params["threadId"] as? String) ?? (params["thread_id"] as? String)
@@ -181,7 +247,7 @@ public enum CodexRpcCodec {
                 let summary = summarizeApproval(toolName: toolName, params: params)
                 let rawParams = encodeJsonString(params) ?? "{}"
                 return .approvalRequest(
-                    id: idString,
+                    id: rpcId,
                     method: method,
                     threadId: threadId,
                     toolName: toolName,
@@ -189,11 +255,11 @@ public enum CodexRpcCodec {
                     rawParamsJson: rawParams
                 )
             }
-            return .notification(method: method)
+            return .unsupportedRequest(id: rpcId, method: method)
         }
 
         // 2. Response to a client request (has id, no method)
-        if let idString {
+        if let idString = rpcId?.description {
             if let errorObj = json["error"] as? [String: Any] {
                 let message = (errorObj["message"] as? String) ?? "Unknown JSON-RPC error"
                 return .response(id: idString, resultJson: nil, errorMessage: message)
@@ -207,26 +273,53 @@ public enum CodexRpcCodec {
             let params = (json["params"] as? [String: Any]) ?? [:]
             let threadId = (params["threadId"] as? String) ?? (params["thread_id"] as? String)
 
-            if method.hasSuffix("/delta"),
-               let delta = (params["delta"] as? String) ?? (params["text"] as? String)
-            {
-                return .textDelta(threadId: threadId, delta: delta)
-            }
+            switch method {
+            case "item/agentMessage/delta":
+                guard let delta = params["delta"] as? String else { break }
+                return .textDelta(threadId: threadId, itemId: params["itemId"] as? String, delta: delta)
 
-            if method == "turn/completed" {
-                let status = (params["status"] as? String) ?? "completed"
-                return .turnCompleted(threadId: threadId, status: status)
-            }
+            case "turn/started":
+                guard let turnId = (params["turn"] as? [String: Any])?["id"] as? String else { break }
+                return .turnStarted(threadId: threadId, turnId: turnId)
 
+            case "turn/completed":
+                let turn = params["turn"] as? [String: Any]
+                return .turnCompleted(
+                    threadId: threadId,
+                    status: turn?["status"] as? String ?? "completed",
+                    errorMessage: (turn?["error"] as? [String: Any])?["message"] as? String
+                )
+
+            case "serverRequest/resolved":
+                guard let requestId = CodexRpcId(params["requestId"]) else { break }
+                return .requestResolved(threadId: threadId, requestId: requestId)
+
+            case "thread/tokenUsage/updated":
+                guard let usage = params["tokenUsage"] as? [String: Any],
+                      let total = usage["total"] as? [String: Any]
+                else { break }
+                return .tokenUsage(
+                    threadId: threadId,
+                    contextTokens: (usage["last"] as? [String: Any])?["inputTokens"] as? Int ?? 0,
+                    total: CodexTokenUsage(
+                        inputTokens: total["inputTokens"] as? Int ?? 0,
+                        cachedInputTokens: total["cachedInputTokens"] as? Int ?? 0,
+                        outputTokens: total["outputTokens"] as? Int ?? 0
+                    )
+                )
+
+            case "account/rateLimits/updated":
+                guard let limits = params["rateLimits"] as? [String: Any],
+                      let snapshot = CodexRateLimits.snapshot(from: limits)
+                else { break }
+                return .rateLimits(snapshot)
+
+            default:
+                break
+            }
             return .notification(method: method)
         }
 
-        return nil
-    }
-
-    private static func stringifyId(_ raw: Any?) -> String? {
-        if let s = raw as? String { return s }
-        if let n = raw as? Int { return String(n) }
         return nil
     }
 
@@ -250,6 +343,29 @@ public enum CodexRpcCodec {
             return "\(toolName): \(reason)"
         }
         return toolName
+    }
+}
+
+/// Reads quota windows in both spellings: camelCase from app-server, snake_case from rollout files.
+enum CodexRateLimits {
+    static func snapshot(from limits: [String: Any], capturedAt: Date = Date()) -> QuotaSnapshotRecord? {
+        // Other ids are separate per-model limits.
+        guard (limits["limitId"] ?? limits["limit_id"]) as? String ?? "codex" == "codex" else { return nil }
+        var snapshot = QuotaSnapshotRecord(provider: .codex, capturedAt: capturedAt)
+        for (name, usualMinutes) in [("primary", 300), ("secondary", 10_080)] {
+            guard let window = limits[name] as? [String: Any],
+                  let percent = (window["usedPercent"] ?? window["used_percent"]) as? Double
+            else { continue }
+            let resetsAt = ((window["resetsAt"] ?? window["resets_at"]) as? Double).map(Date.init(timeIntervalSince1970:))
+            // The slot does not say how long a window is: free plans put a 30-day one in `primary`.
+            // shortcut: only 5h and 7d windows are tracked, add a column if monthly plans matter.
+            switch (window["windowDurationMins"] ?? window["window_minutes"]) as? Int ?? usualMinutes {
+            case 300: (snapshot.fiveHourUtilization, snapshot.resetsAt) = (percent / 100, resetsAt)
+            case 10_080: (snapshot.sevenDayUtilization, snapshot.sevenDayResetsAt) = (percent / 100, resetsAt)
+            default: break
+            }
+        }
+        return snapshot.fiveHourUtilization == nil && snapshot.sevenDayUtilization == nil ? nil : snapshot
     }
 }
 
@@ -278,23 +394,9 @@ public enum CodexRolloutParser {
         let rateLimits = (payload["rate_limits"] as? [String: Any])
             ?? (json["rate_limits"] as? [String: Any])
 
-        var quotaSnapshot: QuotaSnapshotRecord?
-        if let rateLimits {
-            let primary = rateLimits["primary"] as? [String: Any]
-            let secondary = rateLimits["secondary"] as? [String: Any]
-            let fiveHour = parsePercent(primary?["used_percent"] ?? rateLimits["five_hour_percent"])
-            let sevenDay = parsePercent(secondary?["used_percent"] ?? rateLimits["seven_day_percent"])
-            let resetsAt = parseEpochDate(primary?["resets_at"] ?? secondary?["resets_at"])
-
-            if fiveHour != nil || sevenDay != nil {
-                quotaSnapshot = QuotaSnapshotRecord(
-                    provider: .codex,
-                    fiveHourUtilization: fiveHour,
-                    sevenDayUtilization: sevenDay,
-                    resetsAt: resetsAt
-                )
-            }
-        }
+        let capturedAt = (json["timestamp"] as? String)
+            .flatMap { try? Date($0, strategy: .iso8601.year().month().day().time(includingFractionalSeconds: true)) }
+        let quotaSnapshot = rateLimits.flatMap { CodexRateLimits.snapshot(from: $0, capturedAt: capturedAt ?? Date()) }
 
         if inputTokens == 0 && cachedTokens == 0 && outputTokens == 0 && quotaSnapshot == nil {
             return nil
@@ -308,27 +410,22 @@ public enum CodexRolloutParser {
         )
     }
 
-    private static func parsePercent(_ raw: Any?) -> Double? {
-        if let d = raw as? Double {
-            return d > 1.0 ? d / 100.0 : d
+    /// Quota from the most recent rollout file, so the HUD has data before the first Codex turn.
+    public static func latestQuota(
+        sessionsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/sessions")
+    ) -> QuotaSnapshotRecord? {
+        // <year>/<month>/<day>/rollout-<timestamp>-<id>.jsonl, so the last name at each level is newest.
+        var url = sessionsDirectory
+        for _ in 0..<4 {
+            guard let newest = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+                .filter({ !$0.hasPrefix(".") }).max()
+            else { return nil }
+            url.appendPathComponent(newest)
         }
-        if let i = raw as? Int {
-            return Double(i) / 100.0
-        }
-        return nil
-    }
-
-    private static func parseEpochDate(_ raw: Any?) -> Date? {
-        if let d = raw as? Double {
-            return d > 10_000_000_000
-                ? Date(timeIntervalSince1970: d / 1000.0)
-                : Date(timeIntervalSince1970: d)
-        }
-        if let i = raw as? Int {
-            let d = Double(i)
-            return d > 10_000_000_000
-                ? Date(timeIntervalSince1970: d / 1000.0)
-                : Date(timeIntervalSince1970: d)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        for line in data.split(separator: 0x0A).reversed() where line.range(of: Data("\"rate_limits\"".utf8)) != nil {
+            if let quota = parseLine(String(decoding: line, as: UTF8.self))?.quotaSnapshot { return quota }
         }
         return nil
     }

@@ -20,9 +20,8 @@ public actor LocalSessionSupervisor: SessionSupervisor {
         self.claudeDriver = claude
         self.codexDriver = codex
 
-        var rawCont: AsyncStream<AgentSessionEvent>.Continuation?
-        self.mergedStream = AsyncStream { rawCont = $0 }
-        let cont = rawCont!
+        let (stream, cont) = AsyncStream<AgentSessionEvent>.makeStream()
+        self.mergedStream = stream
         self.continuation = cont
 
         let claudeEvents = claude.eventStream
@@ -42,13 +41,13 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     }
 
     public func launch(_ request: LaunchSessionRequest) async throws {
-        providerBySessionId[request.sessionId] = request.provider
         switch request.provider {
         case .claude:
             try await claudeDriver.launch(request)
         case .codex:
             _ = try await codexDriver.launchSession(request)
         }
+        providerBySessionId[request.sessionId] = request.provider
     }
 
     public func sendPrompt(sessionId: String, prompt: String) async throws {
@@ -80,10 +79,23 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     public func interrupt(sessionId: String) async throws {
         switch providerBySessionId[sessionId] {
         case .claude:
-            await claudeDriver.interrupt(sessionId: sessionId)
-        case .codex, nil:
-            break
+            try await claudeDriver.interrupt(sessionId: sessionId)
+        case .codex:
+            try await codexDriver.interrupt(sessionId: sessionId)
+        case nil:
+            throw ClaudeDriverError.sessionNotFound(sessionId)
         }
+    }
+
+    public func terminate(sessionId: String) async {
+        await claudeDriver.terminate(sessionId: sessionId)
+        await codexDriver.terminate(sessionId: sessionId)
+        providerBySessionId[sessionId] = nil
+    }
+
+    public func isActive(sessionId: String) async -> Bool {
+        if await claudeDriver.isActive(sessionId: sessionId) { return true }
+        return await codexDriver.isActive(sessionId: sessionId)
     }
 
     public func drainForRelaunch() async {
