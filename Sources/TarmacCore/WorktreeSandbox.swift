@@ -107,7 +107,7 @@ public final class WorktreeSandbox: Sendable {
             try excludeFromGit([".env.tarmac"] + clonedCaches, projectRoot: project.rootPath)
 
             let executedScripts = try runScripts(
-                T3ProjectConfig.load(fromRepoRoot: project.rootPath)?.worktreeCreateScripts ?? [],
+                Self.scriptConfig(for: project).worktreeCreateScripts,
                 worktree: record,
                 projectRoot: project.rootPath
             )
@@ -136,9 +136,10 @@ public final class WorktreeSandbox: Sendable {
     /// Throws `uncommittedChanges` before touching anything unless `force` is set.
     public func settleAndRemoveWorktree(
         _ worktree: WorktreeRecord,
-        projectRoot: String,
+        project: ProjectRecord,
         force: Bool = false
     ) throws {
+        let projectRoot = project.rootPath
         let exists = FileManager.default.fileExists(atPath: worktree.path)
         if exists, !force { try requireClean(worktree) }
 
@@ -147,7 +148,7 @@ public final class WorktreeSandbox: Sendable {
         if exists {
             do {
                 // The worktree is about to go, so settle scripts always run to completion.
-                let scripts = try T3ProjectConfig.load(fromRepoRoot: projectRoot)?.settleScripts ?? []
+                let scripts = try Self.scriptConfig(for: project).settleScripts
                 _ = try runScripts(
                     scripts.map { var script = $0; script.async = nil; return script },
                     worktree: worktree,
@@ -247,6 +248,10 @@ public final class WorktreeSandbox: Sendable {
         ProcessInfo.processInfo.environment
             .merging(Self.environmentForWorktree(portBase: worktree.portBase, slug: worktree.slug)) { $1 }
             .merging(["T3CODE_PROJECT_ROOT": projectRoot, "T3CODE_WORKTREE_PATH": worktree.path]) { $1 }
+    }
+
+    private static func scriptConfig(for project: ProjectRecord) throws -> T3ProjectConfig {
+        try T3ProjectConfig.load(fromRepoRoot: project.rootPath) ?? T3ProjectConfig(scripts: project.scripts ?? [])
     }
 
     /// Runs scripts in order. `async` ones are started and stay running until the worktree settles.

@@ -97,13 +97,13 @@ struct WorktreeSandboxTests {
         let wip = URL(fileURLWithPath: first.worktree.path).appendingPathComponent("wip.txt")
         try "work".write(to: wip, atomically: true, encoding: .utf8)
         #expect(throws: WorktreeSandboxError.self) {
-            try sandbox.settleAndRemoveWorktree(first.worktree, projectRoot: repoDir.path)
+            try sandbox.settleAndRemoveWorktree(first.worktree, project: project)
         }
         #expect(ProcessGroupReaper.isProcessGroupAlive(pgid: devServer))
         try FileManager.default.removeItem(at: wip)
 
         // A clean worktree settles without force, stops its dev server and runs settle hooks.
-        try sandbox.settleAndRemoveWorktree(first.worktree, projectRoot: repoDir.path)
+        try sandbox.settleAndRemoveWorktree(first.worktree, project: project)
         #expect(!FileManager.default.fileExists(atPath: first.worktree.path))
         #expect(!ProcessGroupReaper.isProcessGroupAlive(pgid: devServer))
         #expect(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("settled").path))
@@ -145,8 +145,8 @@ struct WorktreeSandboxTests {
         // A broken settle script stops a normal settle but not a forced one.
         try #"{"scripts":[{"name":"x","command":"exit 3","runOnSettle":true,"async":true}]}"#
             .write(to: config, atomically: true, encoding: .utf8)
-        #expect(throws: ProcessGroupError.self) { try sandbox.settleAndRemoveWorktree(worktree, projectRoot: repoDir.path) }
-        try sandbox.settleAndRemoveWorktree(worktree, projectRoot: repoDir.path, force: true)
+        #expect(throws: ProcessGroupError.self) { try sandbox.settleAndRemoveWorktree(worktree, project: project) }
+        try sandbox.settleAndRemoveWorktree(worktree, project: project, force: true)
         #expect(try db.fetchActiveWorktrees().isEmpty)
     }
 
