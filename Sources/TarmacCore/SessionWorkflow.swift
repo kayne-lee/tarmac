@@ -115,25 +115,50 @@ public struct SessionWorkflow: Sendable {
     public func settle(sessionId: String, force: Bool = false) async throws {
         guard let session = try database.fetchSession(id: sessionId) else { throw SessionWorkflowError.notFound }
         guard session.status != .settled else { return }
-        let worktreeToRemove = try await database.pool.read { db -> (WorktreeRecord, ProjectRecord)? in
-            guard let worktreeId = session.worktreeId,
+
+        // Fail fast before marking settled when the tree is dirty and this looks like the last open session.
+        if !force {
+            let candidate = try await database.pool.read { db -> WorktreeRecord? in
+                guard let worktreeId = session.worktreeId,
+                      let worktree = try WorktreeRecord.fetchOne(db, key: worktreeId), worktree.settledAt == nil,
+                      sandbox.isOwned(worktree),
+                      try SessionRecord
+                          .filter(Column("worktreeId") == worktreeId && Column("id") != sessionId)
+                          .filter(Column("status") != SessionStatus.settled.rawValue)
+                          .isEmpty(db)
+                else { return nil }
+                return worktree
+            }
+            if let candidate, FileManager.default.fileExists(atPath: candidate.path) {
+                try await Self.runBlocking { [sandbox] in try sandbox.requireClean(candidate) }
+            }
+        }
+
+        // Atomically mark settled and decide whether this transaction closed the last open session on the worktree.
+        let outcome = try await database.pool.write { db -> (didSettle: Bool, worktreeToRemove: (WorktreeRecord, ProjectRecord)?) in
+            guard var current = try SessionRecord.fetchOne(db, key: sessionId), current.status != .settled else {
+                return (false, nil)
+            }
+            try current.updateChanges(db) {
+                $0.status = .settled
+                $0.attentionBucket = .done
+                $0.updatedAt = Date()
+            }
+            guard let worktreeId = current.worktreeId,
                   let worktree = try WorktreeRecord.fetchOne(db, key: worktreeId), worktree.settledAt == nil,
                   sandbox.isOwned(worktree),
-                  let project = try ProjectRecord.fetchOne(db, key: session.projectId),
+                  let project = try ProjectRecord.fetchOne(db, key: current.projectId),
                   try SessionRecord
-                      .filter(Column("worktreeId") == worktreeId && Column("id") != sessionId)
+                      .filter(Column("worktreeId") == worktreeId)
                       .filter(Column("status") != SessionStatus.settled.rawValue)
                       .isEmpty(db)
-            else { return nil }
-            return (worktree, project)
+            else { return (true, nil) }
+            return (true, (worktree, project))
         }
-        if let (worktree, _) = worktreeToRemove, !force {
-            try await Self.runBlocking { [sandbox] in try sandbox.requireClean(worktree) }
-        }
-        // First, so no prompt can bring the agent back while its worktree goes away.
-        guard try database.setState(sessionId, .settled, .done) else { return }
+        guard outcome.didSettle else { return }
+
         await supervisor.terminate(sessionId: sessionId)
-        guard let (worktree, project) = worktreeToRemove else { return }
+        guard let (worktree, project) = outcome.worktreeToRemove else { return }
         do {
             try await Self.runBlocking { [sandbox] in
                 try sandbox.settleAndRemoveWorktree(worktree, project: project, force: force)
