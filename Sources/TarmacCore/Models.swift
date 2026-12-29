@@ -74,7 +74,6 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
     public var branchName: String
     public var path: String
     public var portBase: Int
-    public var activePgid: Int32?
     public var createdAt: Date
     public var settledAt: Date?
 
@@ -85,7 +84,6 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
         branchName: String,
         path: String,
         portBase: Int,
-        activePgid: Int32? = nil,
         createdAt: Date = Date(),
         settledAt: Date? = nil
     ) {
@@ -95,7 +93,6 @@ public struct WorktreeRecord: Codable, Sendable, Equatable, FetchableRecord, Per
         self.branchName = branchName
         self.path = path
         self.portBase = portBase
-        self.activePgid = activePgid
         self.createdAt = createdAt
         self.settledAt = settledAt
     }

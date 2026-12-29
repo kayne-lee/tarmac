@@ -1,6 +1,14 @@
 import Foundation
 import GRDB
 
+public enum TarmacDatabaseError: Error, LocalizedError, Sendable {
+    case noFreePortBlock
+
+    public var errorDescription: String? {
+        "All worktree port blocks are in use. Settle a worktree to free one."
+    }
+}
+
 public final class TarmacDatabase: Sendable {
     public let pool: DatabasePool
 
@@ -48,12 +56,16 @@ public final class TarmacDatabase: Sendable {
                     .references("projects", onDelete: .cascade)
                 t.column("slug", .text).notNull()
                 t.column("branchName", .text).notNull()
-                t.column("path", .text).notNull().unique()
-                t.column("portBase", .integer).notNull().unique()
-                t.column("activePgid", .integer)
+                t.column("path", .text).notNull()
+                t.column("portBase", .integer).notNull()
                 t.column("createdAt", .datetime).notNull()
                 t.column("settledAt", .datetime)
             }
+            // Settled worktrees release their path and port block for reuse.
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX idx_worktrees_active_path ON worktrees(path) WHERE settledAt IS NULL;
+                CREATE UNIQUE INDEX idx_worktrees_active_port ON worktrees(portBase) WHERE settledAt IS NULL;
+                """)
 
             try db.create(table: "sessions") { t in
                 t.primaryKey("id", .text)
@@ -149,17 +161,25 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
-    public func nextAvailablePortBase(startPort: Int = 10_000, stride: Int = 10) throws -> Int {
-        try pool.read { db in
-            let usedPorts = Set(
-                try Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
-            )
-            var candidate = startPort
-            while usedPorts.contains(candidate) {
-                candidate += stride
-            }
-            return candidate
+    /// Allocates a free port block and inserts the worktree in one transaction, so concurrent
+    /// callers can never be handed the same block.
+    @discardableResult
+    public func insertWorktree(allocatingPort makeRecord: (_ portBase: Int) -> WorktreeRecord) throws -> WorktreeRecord {
+        try pool.write { db in
+            let worktree = makeRecord(try Self.nextAvailablePortBase(db))
+            try worktree.insert(db)
+            return worktree
         }
+    }
+
+    static func nextAvailablePortBase(_ db: Database) throws -> Int {
+        let usedPorts = try Set(
+            Int.fetchAll(db, sql: "SELECT portBase FROM worktrees WHERE settledAt IS NULL")
+        )
+        guard let free = stride(from: 10_000, through: 65_520, by: 10).first(where: { !usedPorts.contains($0) }) else {
+            throw TarmacDatabaseError.noFreePortBlock
+        }
+        return free
     }
 
     // MARK: - Sessions & Attention Inbox
