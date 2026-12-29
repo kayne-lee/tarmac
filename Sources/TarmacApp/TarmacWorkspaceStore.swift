@@ -239,6 +239,8 @@ final class TarmacWorkspaceStore {
             do {
                 try await workflow?.settle(sessionId: session.id)
             } catch {
+                // The agent may have been stopped in the middle of a turn.
+                if snapshot.session(withId: session.id)?.status != .running { liveText[session.id] = nil }
                 let alert = NSAlert()
                 alert.alertStyle = .critical
                 alert.messageText = "Settle “\(session.title)” anyway?"

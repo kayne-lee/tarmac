@@ -18,10 +18,10 @@ struct SplitLayoutTreeTests {
             containerWidth: 1270
         )
         #expect(twoPanes.root.allLeaves.count == 2)
-        #expect(SplitLayoutGuardrails.minimumRequiredWidth(for: twoPanes.root) == 900)
+        #expect(SplitLayoutGuardrails.minimumRequiredWidth(for: twoPanes.root) == 901)
 
-        // A 3rd horizontal column requires 1350pt (> 1270pt) and must be refused
-        #expect(throws: SplitLayoutError.belowMinimumWidth(required: 1350, available: 1270)) {
+        // A 3rd horizontal column requires 1352pt (> 1270pt) and must be refused
+        #expect(throws: SplitLayoutError.belowMinimumWidth(required: 1352, available: 1270)) {
             try SplitLayoutEngine.split(
                 root: twoPanes.root,
                 targetPaneId: twoPanes.newPaneId,

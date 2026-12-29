@@ -77,7 +77,7 @@ public enum SplitLayoutGuardrails {
         case let .split(_, axis, _, first, second):
             switch axis {
             case .horizontal:
-                return minimumRequiredWidth(for: first) + minimumRequiredWidth(for: second)
+                return minimumRequiredWidth(for: first) + 1 + minimumRequiredWidth(for: second) // 1 for the divider
             case .vertical:
                 return max(minimumRequiredWidth(for: first), minimumRequiredWidth(for: second))
             }

@@ -10,6 +10,7 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
     case noHandoff
     case nothingToReview
     case consoleCreditUsedUp
+    case shuttingDown
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +21,7 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
         case .noHandoff: return "The agent did not write a handoff. Answer it in the chat, then try again."
         case .nothingToReview: return "This session has no changes to review"
         case .consoleCreditUsedUp: return "This month's Console credit is used up. More prompts would cost real money."
+        case .shuttingDown: return "Tarmac is quitting"
         case .settled: return "This session is settled. Start a new session to continue."
         }
     }
@@ -51,6 +53,16 @@ public struct SessionWorkflow: Sendable {
                     Column("status").set(to: SessionStatus.idle.rawValue),
                     Column("attentionBucket").set(to: AttentionBucket.readyToReview.rawValue)
                 )
+            // Quitting while a settle was removing the worktree left it behind; let the user settle again.
+            for worktree in try WorktreeRecord.filter(Column("settledAt") == nil).fetchAll(db) where sandbox.isOwned(worktree) {
+                let sessions = try SessionRecord
+                    .filter(Column("worktreeId") == worktree.id).order(Column("updatedAt").desc).fetchAll(db)
+                guard var last = sessions.first, sessions.allSatisfy({ $0.status == .settled }) else { continue }
+                try last.updateChanges(db) {
+                    $0.status = .idle
+                    $0.attentionBucket = .readyToReview
+                }
+            }
         }
     }
 
