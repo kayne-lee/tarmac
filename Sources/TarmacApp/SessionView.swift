@@ -7,7 +7,6 @@ struct SessionView: View {
     let session: SessionRecord
 
     @State private var messages: [MessageRecord] = []
-    @State private var draft = ""
     @FocusState private var isComposerFocused: Bool
 
     private var isWorking: Bool {
@@ -20,7 +19,7 @@ struct SessionView: View {
             Divider()
             transcript
             approvals
-            composer
+            if session.status != .settled { composer }
         }
         .task(id: session.id) {
             messages = []
@@ -32,6 +31,11 @@ struct SessionView: View {
                 store.report(error)
             }
         }
+    }
+
+    private var draft: String {
+        get { store.drafts[session.id] ?? "" }
+        nonmutating set { store.drafts[session.id] = newValue }
     }
 
     private var header: some View {
@@ -61,7 +65,7 @@ struct SessionView: View {
             LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(messages, id: \.id) { MessageRow(role: $0.role, text: $0.content) }
                 if let live = store.liveText[session.id], !live.isEmpty {
-                    MessageRow(role: "assistant", text: live)
+                    MessageRow(role: "assistant", text: live, isLive: true)
                 } else if session.status == .running {
                     ProgressView().controlSize(.small)
                 }
@@ -89,7 +93,7 @@ struct SessionView: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message \(session.provider.rawValue)", text: $draft, axis: .vertical)
+            TextField("Message \(session.provider.rawValue)", text: Binding(get: { draft }, set: { draft = $0 }), axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...8)
                 .focused($isComposerFocused)
@@ -118,13 +122,15 @@ struct SessionView: View {
 private struct MessageRow: View {
     let role: String
     let text: String
+    /// Parsing the whole reply again for every new word would get slower and slower.
+    var isLive = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(role.capitalized)
                 .font(.caption.bold())
                 .foregroundStyle(role == "system" ? .red : .secondary)
-            Text(markdown)
+            Text(isLive ? AttributedString(text) : markdown)
                 .textSelection(.enabled)
         }
     }

@@ -45,13 +45,14 @@ struct NewSessionSheet: View {
         .disabled(isCreating)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }
+                Button("Cancel") { dismiss() }.disabled(isCreating)
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button(isCreating ? "Starting…" : "Start", action: create)
                     .disabled(isCreating || projectId == nil || task.isEmpty)
             }
         }
+        .interactiveDismissDisabled(isCreating)
         .onAppear { reloadProjects(selecting: nil) }
     }
 
@@ -91,7 +92,8 @@ struct NewSessionSheet: View {
                 )
                 onCreated(session.id)
                 dismiss()
-                _ = await store.send(task, to: session.id)
+                // Launching can fail, for example without the CLI. Keep the text for another try.
+                if await !store.send(task, to: session.id) { store.drafts[session.id] = task }
             } catch {
                 errorMessage = error.localizedDescription
             }

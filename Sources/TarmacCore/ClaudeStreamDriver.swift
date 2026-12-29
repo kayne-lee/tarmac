@@ -123,17 +123,19 @@ public actor ClaudeStreamDriver {
         active[sessionId]?.isInterrupted = true
     }
 
-    /// Ends the process on purpose, so no `sessionExited` event follows.
-    public func terminate(sessionId: String) {
+    /// Ends the process on purpose and waits for it, so no `sessionExited` event follows.
+    public func terminate(sessionId: String) async {
         guard let entry = active.removeValue(forKey: sessionId) else { return }
-        entry.process.terminate()
         savePartialTurn(entry, sessionId: sessionId)
         try? database?.closeApprovals(sessionId: sessionId, as: .cancelled)
+        await entry.process.stop()
     }
 
-    public func drainAll() {
-        for sessionId in Array(active.keys) {
-            terminate(sessionId: sessionId)
+    public func drainAll() async {
+        await withTaskGroup(of: Void.self) { group in
+            for sessionId in Array(active.keys) {
+                group.addTask { await self.terminate(sessionId: sessionId) }
+            }
         }
     }
 

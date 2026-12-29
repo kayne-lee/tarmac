@@ -56,15 +56,25 @@ public actor LocalSessionSupervisor: SessionSupervisor {
 
     public func sendPrompt(sessionId: String, prompt: String) async throws {
         if let database, await !isActive(sessionId: sessionId) {
-            try await launch(database.launchRequest(sessionId: sessionId))
+            let request = try database.launchRequest(sessionId: sessionId)
+            do {
+                try await launch(request)
+            } catch {
+                _ = try? database.setState(sessionId, .failed, .needsYou)
+                throw error
+            }
         }
         let previous = try database?.fetchSession(id: sessionId)
         // Before sending: a fast turn could otherwise finish first and then be marked as running.
-        try database?.setState(sessionId, .running, .working)
+        if let database, try !database.setState(sessionId, .running, .working) {
+            // Settled while the agent was starting.
+            await terminate(sessionId: sessionId)
+            throw SessionWorkflowError.settled
+        }
         do {
             try await deliver(prompt, to: sessionId)
         } catch {
-            if let previous { try? database?.setState(sessionId, previous.status, previous.attentionBucket) }
+            if let previous { _ = try? database?.setState(sessionId, previous.status, previous.attentionBucket) }
             throw error
         }
     }

@@ -134,6 +134,19 @@ struct InlineApprovalCard: View {
                 .lineLimit(showsShortcuts ? 12 : 2)
                 .help(approval.summary)
 
+            if showsShortcuts {
+                DisclosureGroup("Full request") {
+                    ScrollView {
+                        Text(approval.rawPayloadJson)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 200)
+                }
+                .font(.caption)
+            }
+
             HStack(spacing: 8) {
                 Button(showsShortcuts ? "Allow ⌘Y" : "Allow") {
                     onResolve(true)

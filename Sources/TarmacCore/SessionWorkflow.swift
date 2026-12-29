@@ -4,11 +4,13 @@ import GRDB
 public enum SessionWorkflowError: Error, LocalizedError, Sendable {
     case notFound
     case worktreeRemoved
+    case settled
 
     public var errorDescription: String? {
         switch self {
         case .notFound: return "This session no longer exists"
         case .worktreeRemoved: return "This session's worktree was removed. Start a new session to continue."
+        case .settled: return "This session is settled. Start a new session to continue."
         }
     }
 }
@@ -42,9 +44,10 @@ public struct SessionWorkflow: Sendable {
         }
     }
 
-    /// Stops the dev servers of every worktree. Agents end with their pipes when Tarmac exits.
-    public func stopAllProcesses() throws {
-        try sandbox.reapProcessGroups()
+    /// Stops every agent and the dev servers of every worktree. The supervisor is done after this.
+    public func stopAllProcesses() async throws {
+        await supervisor.drainForRelaunch()
+        try await Self.runBlocking { [sandbox] in try sandbox.reapProcessGroups() }
     }
 
     /// Returns the project for a folder, adding it on first use.
@@ -84,12 +87,14 @@ public struct SessionWorkflow: Sendable {
     }
 
     /// Stops the agent, removes the worktree once no other open session uses it, and files the
-    /// session under Done. Throws `WorktreeSandboxError.uncommittedChanges` unless `force` is set.
+    /// session under Done. Work that would be lost and failing settle scripts throw unless `force` is set.
     public func settle(sessionId: String, force: Bool = false) async throws {
         guard let session = try database.fetchSession(id: sessionId) else { throw SessionWorkflowError.notFound }
+        guard session.status != .settled else { return }
         let worktreeToRemove = try await database.pool.read { db -> (WorktreeRecord, ProjectRecord)? in
             guard let worktreeId = session.worktreeId,
                   let worktree = try WorktreeRecord.fetchOne(db, key: worktreeId), worktree.settledAt == nil,
+                  sandbox.isOwned(worktree),
                   let project = try ProjectRecord.fetchOne(db, key: session.projectId),
                   try SessionRecord
                       .filter(Column("worktreeId") == worktreeId && Column("id") != sessionId)
@@ -101,16 +106,20 @@ public struct SessionWorkflow: Sendable {
         if let (worktree, _) = worktreeToRemove, !force {
             try await Self.runBlocking { [sandbox] in try sandbox.requireClean(worktree) }
         }
+        // First, so no prompt can bring the agent back while its worktree goes away.
+        guard try database.setState(sessionId, .settled, .done) else { return }
         await supervisor.terminate(sessionId: sessionId)
-        if let (worktree, project) = worktreeToRemove {
+        guard let (worktree, project) = worktreeToRemove else { return }
+        do {
             try await Self.runBlocking { [sandbox] in
                 try sandbox.settleAndRemoveWorktree(worktree, project: project, force: force)
             }
-        }
-        try database.updateSession(id: sessionId) {
-            $0.status = .settled
-            $0.attentionBucket = .done
-            $0.updatedAt = Date()
+        } catch {
+            try database.updateSession(id: sessionId) {
+                $0.status = .idle
+                $0.attentionBucket = .readyToReview
+            }
+            throw error
         }
     }
 
@@ -131,6 +140,7 @@ extension TarmacDatabase {
             guard let session = try SessionRecord.fetchOne(db, key: sessionId),
                   let project = try ProjectRecord.fetchOne(db, key: session.projectId)
             else { throw SessionWorkflowError.notFound }
+            guard session.status != .settled else { throw SessionWorkflowError.settled }
 
             var workingDirectory = project.rootPath
             var environment: [String: String] = [:]
@@ -176,11 +186,17 @@ extension TarmacDatabase {
         }
     }
 
-    func setState(_ sessionId: String, _ status: SessionStatus, _ bucket: AttentionBucket) throws {
-        try updateSession(id: sessionId) {
-            $0.status = status
-            $0.attentionBucket = bucket
-            $0.updatedAt = Date()
+    /// Returns false for a settled session, which no late event may reopen.
+    @discardableResult
+    func setState(_ sessionId: String, _ status: SessionStatus, _ bucket: AttentionBucket) throws -> Bool {
+        try pool.write { db in
+            guard var session = try SessionRecord.fetchOne(db, key: sessionId), session.status != .settled else { return false }
+            try session.updateChanges(db) {
+                $0.status = status
+                $0.attentionBucket = bucket
+                $0.updatedAt = Date()
+            }
+            return true
         }
     }
 
@@ -191,7 +207,7 @@ extension TarmacDatabase {
             let isWaiting = try !PendingApprovalRecord
                 .filter(Column("sessionId") == sessionId && Column("status") == ApprovalStatus.pending.rawValue)
                 .isEmpty(db)
-            guard isWaiting != (session.status == .waitingApproval) else { return }
+            guard session.status != .settled, isWaiting != (session.status == .waitingApproval) else { return }
             try session.updateChanges(db) {
                 $0.status = isWaiting ? .waitingApproval : .running
                 $0.attentionBucket = isWaiting ? .needsYou : .working
