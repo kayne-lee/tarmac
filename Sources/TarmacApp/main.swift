@@ -6,25 +6,12 @@ import TarmacCore
 
 @MainActor
 final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
+    private var windowControllers: [TarmacWindowController] = []
     private let workspaceStore = TarmacWorkspaceStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
-
-        let contentView = TarmacShellView(store: workspaceStore)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Tarmac"
-        window.titlebarAppearsTransparent = true
-        window.center()
-        window.contentView = NSHostingView(rootView: contentView)
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
+        openNewWindow(initialSessionId: workspaceStore.selectedSessionId)
 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -34,13 +21,70 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    private var activeWindowController: TarmacWindowController? {
+        if let key = NSApp.keyWindow {
+            return windowControllers.first { $0.window === key }
+        }
+        return windowControllers.last
+    }
+
+    private func openNewWindow(initialSessionId: String? = nil) {
+        let controller = TarmacWindowController(
+            store: workspaceStore,
+            initialSessionId: initialSessionId
+        )
+        if let lastFrame = windowControllers.last?.window?.frame {
+            controller.window?.setFrameOrigin(NSPoint(x: lastFrame.origin.x + 28, y: lastFrame.origin.y - 28))
+        } else {
+            controller.window?.center()
+        }
+        controller.showWindow(nil)
+        windowControllers.append(controller)
+    }
+
+    // MARK: - Menu Actions
+
+    @objc private func newWindowAction(_ sender: Any?) {
+        openNewWindow(initialSessionId: workspaceStore.selectedSessionId)
+    }
+
+    @objc private func splitRightAction(_ sender: Any?) {
+        activeWindowController?.splitState.splitFocused(
+            axis: .horizontal,
+            sessionId: workspaceStore.selectedSessionId
+        )
+    }
+
+    @objc private func splitDownAction(_ sender: Any?) {
+        activeWindowController?.splitState.splitFocused(
+            axis: .vertical,
+            sessionId: workspaceStore.selectedSessionId
+        )
+    }
+
+    @objc private func toggleZoomAction(_ sender: Any?) {
+        activeWindowController?.splitState.toggleZoomFocusedPane()
+    }
+
+    @objc private func toggleGhosttyShellAction(_ sender: Any?) {
+        activeWindowController?.splitState.toggleTerminalMode(mode: .terminalShell)
+    }
+
+    @objc private func toggleGhosttyResumeAction(_ sender: Any?) {
+        activeWindowController?.splitState.toggleTerminalMode(mode: .terminalResume)
+    }
+
     @objc private func jumpToNextAttentionSession(_ sender: Any?) {
         workspaceStore.jumpToNextAttentionSession()
+        if let nextId = workspaceStore.selectedSessionId {
+            activeWindowController?.splitState.assignSessionToFocusedPane(nextId)
+        }
     }
 
     private func installMainMenu() {
         let mainMenu = NSMenu()
 
+        // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(
@@ -51,6 +95,75 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
+        // File Menu (Cmd+N multi-window)
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        let newWinItem = NSMenuItem(
+            title: "New Window",
+            action: #selector(newWindowAction(_:)),
+            keyEquivalent: "n"
+        )
+        newWinItem.keyEquivalentModifierMask = [.command]
+        newWinItem.target = self
+        fileMenu.addItem(newWinItem)
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // Panes Menu (Ghostty shortcuts)
+        let panesMenuItem = NSMenuItem()
+        let panesMenu = NSMenu(title: "Panes")
+
+        let splitRight = NSMenuItem(
+            title: "Split Right",
+            action: #selector(splitRightAction(_:)),
+            keyEquivalent: "d"
+        )
+        splitRight.keyEquivalentModifierMask = [.command]
+        splitRight.target = self
+        panesMenu.addItem(splitRight)
+
+        let splitDown = NSMenuItem(
+            title: "Split Down",
+            action: #selector(splitDownAction(_:)),
+            keyEquivalent: "d"
+        )
+        splitDown.keyEquivalentModifierMask = [.command, .shift]
+        splitDown.target = self
+        panesMenu.addItem(splitDown)
+
+        let toggleZoom = NSMenuItem(
+            title: "Toggle Zoom Pane",
+            action: #selector(toggleZoomAction(_:)),
+            keyEquivalent: "\r"
+        )
+        toggleZoom.keyEquivalentModifierMask = [.command, .shift]
+        toggleZoom.target = self
+        panesMenu.addItem(toggleZoom)
+
+        panesMenu.addItem(.separator())
+
+        let toggleShell = NSMenuItem(
+            title: "Toggle Worktree Shell (Ghostty)",
+            action: #selector(toggleGhosttyShellAction(_:)),
+            keyEquivalent: "t"
+        )
+        toggleShell.keyEquivalentModifierMask = [.command]
+        toggleShell.target = self
+        panesMenu.addItem(toggleShell)
+
+        let toggleResume = NSMenuItem(
+            title: "Handoff to CLI --resume (Ghostty)",
+            action: #selector(toggleGhosttyResumeAction(_:)),
+            keyEquivalent: "t"
+        )
+        toggleResume.keyEquivalentModifierMask = [.command, .shift]
+        toggleResume.target = self
+        panesMenu.addItem(toggleResume)
+
+        panesMenuItem.submenu = panesMenu
+        mainMenu.addItem(panesMenuItem)
+
+        // Inbox Menu (Cmd+Shift+U)
         let inboxMenuItem = NSMenuItem()
         let inboxMenu = NSMenu(title: "Inbox")
         let nextItem = NSMenuItem(
@@ -70,89 +183,46 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
 
 struct TarmacShellView: View {
     @Bindable var store: TarmacWorkspaceStore
+    @Bindable var splitState: WindowSplitState
 
     var body: some View {
         VStack(spacing: 0) {
             NavigationSplitView {
                 AttentionInboxView(store: store)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
-            } detail: {
-                if let session = store.selectedSession {
-                    SessionDetailPlaceholderView(
-                        session: session,
-                        pendingApprovals: store.snapshot.pendingApprovalsBySessionId[session.id] ?? [],
-                        onResolveApproval: { approval, allow in
-                            store.resolveApproval(approval, allow: allow)
+                    .onChange(of: store.selectedSessionId) { _, newValue in
+                        if let newValue {
+                            splitState.assignSessionToFocusedPane(newValue)
                         }
-                    )
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "airplane.departure")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.secondary)
-                        Text("Tarmac")
-                            .font(.title.bold())
-                        Text("Native Swift 6 + libghostty cockpit for Claude Code & Codex")
-                            .foregroundStyle(.secondary)
-                        Text("WAL Ready • \(store.snapshot.projectCount) projects • \(store.snapshot.totalSessionCount) sessions")
-                            .font(.caption.monospaced())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.quaternary, in: Capsule())
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            } detail: {
+                SplitContainerView(
+                    rootNode: splitState.rootNode,
+                    zoomedPaneId: splitState.zoomedPaneId,
+                    focusedPaneId: splitState.focusedPaneId,
+                    store: store,
+                    registry: splitState.registry,
+                    onFocusPane: { paneId in
+                        splitState.focusedPaneId = paneId
+                    },
+                    onToggleTerminal: { paneId, mode in
+                        splitState.toggleTerminalMode(for: paneId, mode: mode)
+                    },
+                    onClosePane: { paneId in
+                        splitState.closePane(paneId)
+                    },
+                    onContainerWidthChange: { width in
+                        splitState.containerWidth = width
+                    }
+                )
             }
 
             QuotaStatusBarView(
                 snapshot: store.snapshot,
-                statusBanner: store.statusBanner,
+                statusBanner: splitState.localToast ?? store.statusBanner,
                 onImportT3: { store.importFromT3Code() }
             )
         }
-    }
-}
-
-struct SessionDetailPlaceholderView: View {
-    let session: SessionRecord
-    let pendingApprovals: [PendingApprovalRecord]
-    let onResolveApproval: (PendingApprovalRecord, Bool) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(session.title)
-                        .font(.title2.bold())
-                    Text("\(session.provider.rawValue) • \(session.model) • effort: \(session.effortLevel)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(session.attentionBucket.rawValue)
-                    .font(.caption.monospaced())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
-            }
-
-            if !pendingApprovals.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Pending Approvals")
-                        .font(.headline)
-                    ForEach(pendingApprovals, id: \.id) { approval in
-                        InlineApprovalCard(approval: approval) { allow in
-                            onResolveApproval(approval, allow)
-                        }
-                    }
-                }
-            }
-
-            Divider()
-            Spacer()
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

@@ -42,6 +42,16 @@ final class TarmacWorkspaceStore {
         return snapshot.session(withId: selectedSessionId)
     }
 
+    func worktree(for session: SessionRecord) -> WorktreeRecord? {
+        guard let worktreeId = session.worktreeId, let database else { return nil }
+        return (try? database.fetchActiveWorktrees())?.first { $0.id == worktreeId }
+    }
+
+    func projectRoot(for projectId: String) -> String? {
+        guard let database else { return nil }
+        return (try? database.fetchProjects())?.first { $0.id == projectId }?.rootPath
+    }
+
     /// `Cmd+Shift+U` — jumps directly to the next `Needs You` or `Ready to Review` session.
     func jumpToNextAttentionSession() {
         if let nextId = AttentionInboxNavigator.nextActionableSessionId(
