@@ -205,8 +205,36 @@ struct AttentionInboxTests {
         try db.upsertApproval(PendingApprovalRecord(
             sessionId: "s", requestId: "r", toolName: "Bash", summary: "x", rawPayloadJson: "{}"
         ))
-        try SessionWorkflow(database: db, supervisor: LocalSessionSupervisor(database: db)).recoverAfterRestart()
+        // Quitting interrupted the first settle; the second worktree still has an open session.
+        for (slug, statuses) in [("cut", [SessionStatus.settled]), ("shared", [.settled, .idle])] {
+            let worktree = try db.insertWorktree {
+                WorktreeRecord(projectId: "p", slug: slug, branchName: slug, path: "/owned/\(slug)", portBase: $0)
+            }
+            for status in statuses {
+                try db.upsertSession(SessionRecord(
+                    id: "\(slug)-\(status.rawValue)", projectId: "p", worktreeId: worktree.id, title: "S",
+                    provider: .claude, model: "", status: status, attentionBucket: .done
+                ))
+            }
+        }
+        try SessionWorkflow(
+            database: db, supervisor: LocalSessionSupervisor(database: db),
+            sandbox: WorktreeSandbox(database: db, worktreesBaseDirectory: "/owned")
+        ).recoverAfterRestart()
         #expect(try db.fetchPendingApprovals().isEmpty)
         #expect(try db.fetchSession(id: "s")?.attentionBucket == .readyToReview)
+        #expect(try db.fetchSession(id: "cut-settled")?.attentionBucket == .readyToReview)
+        #expect(try db.fetchSession(id: "shared-settled")?.status == .settled)
+    }
+
+    @Test("Nothing starts once Tarmac is quitting")
+    func refusesLaunchAfterDrain() async throws {
+        let supervisor = LocalSessionSupervisor()
+        await supervisor.drainForRelaunch()
+        await #expect(throws: SessionWorkflowError.shuttingDown) {
+            try await supervisor.launch(LaunchSessionRequest(
+                sessionId: "s", projectId: "p", workingDirectory: "/tmp", provider: .claude, model: ""
+            ))
+        }
     }
 }
