@@ -163,10 +163,21 @@ struct QuotaStretchingTests {
 
             var request = try db.launchRequest(sessionId: review.session.id)
             #expect(request.isReadOnly)
+            let codexStart = String(
+                decoding: try CodexRpcCodec.encodeThreadStart(
+                    id: "1", cwd: request.workingDirectory, model: request.model,
+                    isReadOnly: request.isReadOnly
+                ),
+                as: UTF8.self
+            )
+            #expect(codexStart.contains(#""sandbox":"read-only""#))
+            #expect(codexStart.contains(#""approvalPolicy":"never""#))
+
             request.provider = .claude
             let arguments = ClaudeLaunchBuilder.arguments(for: request)
             let tools = try #require(arguments.firstIndex(of: "--tools"))
             #expect(arguments[tools + 1] == "Read,Glob,Grep")
+            #expect(arguments.contains("--strict-mcp-config"))
         }
     }
 

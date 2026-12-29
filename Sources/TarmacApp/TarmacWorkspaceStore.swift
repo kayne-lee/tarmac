@@ -213,6 +213,7 @@ final class TarmacWorkspaceStore {
     }
 
     func interrupt(_ session: SessionRecord) {
+        pendingExecutions[session.id] = nil
         Task {
             do { try await supervisor?.interrupt(sessionId: session.id) } catch { report(error) }
         }
