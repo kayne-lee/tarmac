@@ -126,6 +126,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var status: SessionStatus
     public var attentionBucket: AttentionBucket
     public var usesApiCreditOverflow: Bool
+    /// Prompt size of the latest model request. 0 when unknown.
+    public var contextTokens: Int
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -141,6 +143,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         status: SessionStatus = .idle,
         attentionBucket: AttentionBucket = .done,
         usesApiCreditOverflow: Bool = false,
+        contextTokens: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -155,6 +158,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.status = status
         self.attentionBucket = attentionBucket
         self.usesApiCreditOverflow = usesApiCreditOverflow
+        self.contextTokens = contextTokens
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -242,7 +246,9 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
     public var provider: AgentProvider
     public var fiveHourUtilization: Double?
     public var sevenDayUtilization: Double?
+    /// Reset time of the five-hour window.
     public var resetsAt: Date?
+    public var sevenDayResetsAt: Date?
     public var capturedAt: Date
 
     public init(
@@ -251,6 +257,7 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
         fiveHourUtilization: Double? = nil,
         sevenDayUtilization: Double? = nil,
         resetsAt: Date? = nil,
+        sevenDayResetsAt: Date? = nil,
         capturedAt: Date = Date()
     ) {
         self.id = id
@@ -258,6 +265,7 @@ public struct QuotaSnapshotRecord: Codable, Sendable, Equatable, FetchableRecord
         self.fiveHourUtilization = fiveHourUtilization
         self.sevenDayUtilization = sevenDayUtilization
         self.resetsAt = resetsAt
+        self.sevenDayResetsAt = sevenDayResetsAt
         self.capturedAt = capturedAt
     }
 }

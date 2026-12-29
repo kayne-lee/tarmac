@@ -134,4 +134,171 @@ struct ClaudeStreamDriverTests {
         #expect(denyInner["behavior"] as? String == "deny")
         #expect(denyInner["message"] as? String == "Blocked destructive rm")
     }
+
+    @Test("Scales quota by field name and ignores per-model weekly limits")
+    func parsesRateLimitInfo() {
+        func parse(_ info: String) -> ClaudeRateLimitSnapshot? {
+            let line = #"{"type":"rate_limit_event","rate_limit_info":\#(info)}"#
+            guard case let .rateLimit(rate)? = ClaudeStreamParser.parseLine(line) else { return nil }
+            return rate
+        }
+        let full = parse(#"{"rateLimitType":"five_hour","utilization":1,"resetsAt":1798567200}"#)
+        #expect(full?.fiveHourUtilization == 1)
+        #expect(full?.resetsAt == Date(timeIntervalSince1970: 1_798_567_200))
+        #expect(parse(#"{"rateLimitType":"five_hour","used_percentage":1}"#)?.fiveHourUtilization == 0.01)
+        #expect(parse(#"{"rateLimitType":"seven_day","utilization":0.5}"#)?.sevenDayUtilization == 0.5)
+        #expect(parse(#"{"rateLimitType":"seven_day_opus","utilization":0.9}"#) == ClaudeRateLimitSnapshot())
+    }
+
+    // MARK: - Driver against a scripted CLI
+
+    /// Runs `body` with a driver whose `claude` is the given shell script.
+    private func withDriver(
+        _ script: String,
+        apiKey: String? = nil,
+        _ body: (ClaudeStreamDriver, TarmacDatabase, LaunchSessionRequest) async throws -> Void
+    ) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-claude-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("claude")
+        try "#!/bin/sh\n\(script)\n".write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+        let db = try TarmacDatabase(path: dir.appendingPathComponent("t.sqlite").path)
+        try db.upsertProject(ProjectRecord(id: "p", name: "P", rootPath: dir.path))
+        for id in ["s", "s2"] {
+            try db.upsertSession(SessionRecord(id: id, projectId: "p", title: id, provider: .claude, model: "opus"))
+        }
+        let driver = ClaudeStreamDriver(database: db, claudeExecutable: cli.path, overflowApiKeyProvider: { apiKey })
+        let request = LaunchSessionRequest(
+            sessionId: "s", projectId: "p", workingDirectory: dir.path, provider: .claude, model: "opus"
+        )
+        try await body(driver, db, request)
+        await driver.drainAll()
+    }
+
+    private func events(
+        _ driver: ClaudeStreamDriver,
+        until isLast: (AgentSessionEvent) -> Bool
+    ) async -> [AgentSessionEvent] {
+        var seen: [AgentSessionEvent] = []
+        for await event in driver.eventStream {
+            seen.append(event)
+            if isLast(event) { break }
+        }
+        return seen
+    }
+
+    @Test("Round-trips a turn: approval, reply on stdin, native id, context and per-turn cost", .timeLimit(.minutes(1)))
+    func drivesFullTurn() async throws {
+        // Large stderr first: an undrained pipe would hang the CLI here.
+        let script = #"""
+        head -c 200000 /dev/zero | tr '\0' 'x' >&2
+        echo '{"type":"system","subtype":"init","session_id":"native-1"}'
+        cost=0
+        while read -r line; do
+          echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":120000}}}}'
+          printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\342\200\250b"}}}\n'
+          echo '{"type":"control_request","request_id":"r0","request":{"subtype":"mystery"}}'
+          read -r err; echo "$err" >> replies
+          echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}'
+          read -r reply; echo "$reply" >> replies
+          cost=$((cost + 1))
+          echo '{"type":"result","total_cost_usd":'$cost',"result":"b","usage":{"output_tokens":3}}'
+        done
+        """#
+        try await withDriver(script) { driver, db, request in
+            try await driver.launch(request)
+            await #expect(throws: ClaudeDriverError.self) { try await driver.launch(request) }
+
+            for _ in 1...2 {
+                try await driver.sendPrompt(sessionId: "s", prompt: "go")
+                _ = await events(driver) { if case .approvalRequested = $0 { true } else { false } }
+                #expect(try db.fetchPendingApprovals().count == 1)
+                try await driver.resolveApproval(sessionId: "s", requestId: "r1", allow: true)
+                #expect(try db.fetchPendingApprovals().isEmpty)
+                let rest = await events(driver) { if case .turnCompleted = $0 { true } else { false } }
+                guard case let .turnCompleted(_, cost, failed)? = rest.last else { return }
+                #expect(cost == 1)
+                #expect(!failed)
+            }
+
+            let replies = try String(contentsOfFile: request.workingDirectory + "/replies", encoding: .utf8)
+                .split(separator: "\n")
+            #expect(replies[0].contains(#""subtype":"error""#))
+            #expect(replies[1].contains(#""updatedInput":{"command":"ls"}"#))
+            #expect(try db.fetchMessages(sessionId: "s").map(\.content) == ["a\u{2028}b", "a\u{2028}b"])
+            let session = try #require(try db.fetchSession(id: "s"))
+            #expect(session.nativeSessionId == "native-1")
+            #expect(session.contextTokens == 120_005)
+        }
+    }
+
+    @Test("A quiet session does not delay another one", .timeLimit(.minutes(1)))
+    func readsSessionsIndependently() async throws {
+        try await withDriver(#"[ "$TARMAC_QUIET" ] && sleep 5; echo '{"type":"result","result":"hi"}'; sleep 5"#) { driver, _, request in
+            var quiet = request
+            quiet.extraEnvironment = ["TARMAC_QUIET": "1"]
+            var loud = request
+            loud.sessionId = "s2"
+            let start = Date()
+            try await driver.launch(quiet)
+            try await driver.launch(loud)
+            _ = await events(driver) { if case .turnCompleted("s2", _, _) = $0 { true } else { false } }
+            #expect(Date().timeIntervalSince(start) < 4)
+        }
+    }
+
+    @Test("A dead CLI reports its error, cancels approvals and rejects prompts without SIGPIPE", .timeLimit(.minutes(1)))
+    func handlesExit() async throws {
+        let script = #"""
+        exec 0<&-
+        echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}'
+        sleep 1; echo "No conversation found" >&2; exit 7
+        """#
+        try await withDriver(script) { driver, db, request in
+            try await driver.launch(request)
+            _ = await events(driver) { if case .approvalRequested = $0 { true } else { false } }
+            await #expect(throws: ClaudeDriverError.self) { try await driver.sendPrompt(sessionId: "s", prompt: "hi") }
+            let last = await events(driver) { if case .sessionExited = $0 { true } else { false } }.last
+            guard case .sessionExited("s", 7)? = last else { Issue.record("expected exit code 7"); return }
+            #expect(try db.fetchPendingApprovals().isEmpty)
+            #expect(try db.fetchMessages(sessionId: "s").last?.content.contains("No conversation found") == true)
+
+            // Relaunching the same session right after ending it keeps the new process.
+            try await driver.launch(request)
+            await driver.terminate(sessionId: "s")
+            try await driver.launch(request)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(await driver.isActive(sessionId: "s"))
+        }
+    }
+
+    @Test("Overflow without a Keychain key refuses to launch")
+    func refusesOverflowWithoutKey() async throws {
+        try await withDriver("exit 0") { driver, _, request in
+            var overflow = request
+            overflow.usesApiCreditOverflow = true
+            await #expect(throws: ClaudeDriverError.self) { try await driver.launch(overflow) }
+        }
+    }
+
+    @Test("Quota windows reported separately are merged until they reset")
+    func mergesQuotaWindows() async throws {
+        try await withDriver("exit 0") { _, db, _ in
+            let now = Date()
+            try db.recordQuotaSnapshot(QuotaSnapshotRecord(
+                provider: .claude, fiveHourUtilization: 0.9, resetsAt: now.addingTimeInterval(60), capturedAt: now
+            ))
+            try db.recordQuotaSnapshot(QuotaSnapshotRecord(
+                provider: .claude, sevenDayUtilization: 0.3, capturedAt: now.addingTimeInterval(1)
+            ))
+            #expect(try db.latestQuotaSnapshot(provider: .claude)?.fiveHourUtilization == 0.9)
+            let later = try db.recordQuotaSnapshot(QuotaSnapshotRecord(
+                provider: .claude, sevenDayUtilization: 0.4, capturedAt: now.addingTimeInterval(120)
+            ))
+            #expect(later.fiveHourUtilization == nil)
+        }
+    }
 }

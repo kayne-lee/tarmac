@@ -4,8 +4,10 @@ import Foundation
 public enum AgentSessionEvent: Sendable {
     case textDelta(sessionId: String, delta: String)
     case approvalRequested(PendingApprovalRecord)
+    /// The agent withdrew a request before the user answered it.
+    case approvalCancelled(sessionId: String, requestId: String)
     case quotaUpdated(QuotaSnapshotRecord)
-    case turnCompleted(sessionId: String, costUsd: Double)
+    case turnCompleted(sessionId: String, costUsd: Double, failed: Bool)
     case sessionExited(sessionId: String, exitCode: Int32)
 }
 

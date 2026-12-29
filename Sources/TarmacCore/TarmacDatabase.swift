@@ -142,6 +142,15 @@ public final class TarmacDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v4_live_telemetry") { db in
+            try db.alter(table: "sessions") { t in
+                t.add(column: "contextTokens", .integer).notNull().defaults(to: 0)
+            }
+            try db.alter(table: "quota_snapshots") { t in
+                t.add(column: "sevenDayResetsAt", .datetime)
+            }
+        }
+
         return migrator
     }
 
@@ -233,6 +242,21 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
+    public func fetchSession(id: String) throws -> SessionRecord? {
+        try pool.read { db in
+            try SessionRecord.fetchOne(db, key: id)
+        }
+    }
+
+    /// Changes only the fields `change` touches, inside one transaction. Does nothing if the
+    /// session no longer exists.
+    public func updateSession(id: String, _ change: (inout SessionRecord) -> Void) throws {
+        try pool.write { db in
+            guard var session = try SessionRecord.fetchOne(db, key: id) else { return }
+            try session.updateChanges(db, modify: change)
+        }
+    }
+
     public func fetchAttentionInboxSessions() throws -> [SessionRecord] {
         let sessions = try pool.read { db in
             try SessionRecord.fetchAll(db)
@@ -279,11 +303,41 @@ public final class TarmacDatabase: Sendable {
         }
     }
 
+    /// Closes pending approvals of a session: one request, or all of them when `requestId` is nil.
+    public func closeApprovals(sessionId: String, requestId: String? = nil, as status: ApprovalStatus) throws {
+        _ = try pool.write { db in
+            var pending = PendingApprovalRecord
+                .filter(Column("sessionId") == sessionId)
+                .filter(Column("status") == ApprovalStatus.pending.rawValue)
+            if let requestId { pending = pending.filter(Column("requestId") == requestId) }
+            try pending.updateAll(db, Column("status").set(to: status.rawValue), Column("resolvedAt").set(to: Date()))
+        }
+    }
+
     // MARK: - Quota Snapshots
 
-    public func recordQuotaSnapshot(_ snapshot: QuotaSnapshotRecord) throws {
+    /// Providers often report one window at a time. The other window is carried over from the last
+    /// snapshot until it resets, so the latest row always describes both.
+    @discardableResult
+    public func recordQuotaSnapshot(_ snapshot: QuotaSnapshotRecord) throws -> QuotaSnapshotRecord {
         try pool.write { db in
-            try snapshot.insert(db)
+            var merged = snapshot
+            let previous = try QuotaSnapshotRecord
+                .filter(Column("provider") == snapshot.provider.rawValue)
+                .order(Column("capturedAt").desc)
+                .fetchOne(db)
+            if let previous {
+                if merged.fiveHourUtilization == nil, previous.resetsAt ?? .distantFuture > snapshot.capturedAt {
+                    merged.fiveHourUtilization = previous.fiveHourUtilization
+                    merged.resetsAt = previous.resetsAt
+                }
+                if merged.sevenDayUtilization == nil, previous.sevenDayResetsAt ?? .distantFuture > snapshot.capturedAt {
+                    merged.sevenDayUtilization = previous.sevenDayUtilization
+                    merged.sevenDayResetsAt = previous.sevenDayResetsAt
+                }
+            }
+            try merged.insert(db)
+            return merged
         }
     }
 
