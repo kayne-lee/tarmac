@@ -126,6 +126,16 @@ public final class TarmacDatabase: Sendable {
             try db.create(index: "idx_quota_provider", on: "quota_snapshots", columns: ["provider", "capturedAt"])
         }
 
+        migrator.registerMigration("v2_process_groups") { db in
+            try db.create(table: "process_groups") { t in
+                t.primaryKey("pgid", .integer)
+                t.column("worktreeId", .text).notNull()
+                    .references("worktrees", onDelete: .cascade)
+                t.column("leaderStartedAt", .double).notNull()
+                t.column("command", .text).notNull()
+            }
+        }
+
         return migrator
     }
 
@@ -148,6 +158,12 @@ public final class TarmacDatabase: Sendable {
     public func upsertWorktree(_ worktree: WorktreeRecord) throws {
         try pool.write { db in
             try worktree.save(db)
+        }
+    }
+
+    public func deleteWorktree(id: String) throws {
+        _ = try pool.write { db in
+            try WorktreeRecord.deleteOne(db, key: id)
         }
     }
 
@@ -180,6 +196,27 @@ public final class TarmacDatabase: Sendable {
             throw TarmacDatabaseError.noFreePortBlock
         }
         return free
+    }
+
+    // MARK: - Process Groups
+
+    public func recordProcessGroup(_ group: ProcessGroupRecord) throws {
+        try pool.write { db in
+            try group.save(db)
+        }
+    }
+
+    public func fetchProcessGroups(worktreeId: String? = nil) throws -> [ProcessGroupRecord] {
+        try pool.read { db in
+            guard let worktreeId else { return try ProcessGroupRecord.fetchAll(db) }
+            return try ProcessGroupRecord.filter(Column("worktreeId") == worktreeId).fetchAll(db)
+        }
+    }
+
+    public func deleteProcessGroup(pgid: Int32) throws {
+        _ = try pool.write { db in
+            try ProcessGroupRecord.deleteOne(db, key: pgid)
+        }
     }
 
     // MARK: - Sessions & Attention Inbox
