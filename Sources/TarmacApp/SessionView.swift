@@ -49,7 +49,7 @@ struct SessionView: View {
     private var transcript: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(messages, id: \.id) { MessageRow(role: $0.role, text: $0.content) }
+                ForEach(messages, id: \.id) { MessageRow(role: $0.role, text: $0.content, receipt: SavingsReceipt(for: $0)) }
                 if let live = store.liveText[session.id], !live.isEmpty {
                     MessageRow(role: "assistant", text: live, isLive: true)
                 } else if session.status == .running {
@@ -110,6 +110,7 @@ private struct MessageRow: View {
     let text: String
     /// Parsing the whole reply again for every new word would get slower and slower.
     var isLive = false
+    var receipt: SavingsReceipt?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -118,7 +119,21 @@ private struct MessageRow: View {
                 .foregroundStyle(role == "system" ? .red : .secondary)
             Text(isLive ? AttributedString(text) : markdown)
                 .textSelection(.enabled)
+            if let receipt {
+                Text(caption(receipt))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .help("Estimated from API list prices. On a subscription this is quota value, not money.")
+            }
         }
+    }
+
+    private func caption(_ receipt: SavingsReceipt) -> String {
+        func usd(_ value: Double) -> String { value.formatted(.currency(code: "USD").precision(.fractionLength(3))) }
+        let saved = receipt.savedUsd
+        return "≈ \(usd(receipt.actualUsd)) API value"
+            + (abs(saved) < 0.0005 ? "" : " • \(usd(abs(saved))) \(saved > 0 ? "less" : "more") than Opus 5.5")
+            + (receipt.coldWritePenaltyUsd < 0.0005 ? "" : " • includes \(usd(receipt.coldWritePenaltyUsd)) for the model switch")
     }
 
     private var markdown: AttributedString {

@@ -130,11 +130,16 @@ struct PaneView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(session?.title ?? "Empty Pane").font(.callout.weight(.semibold))
                 if let session {
-                    Text([
+                    Button(([
                         session.provider.rawValue,
                         session.model.isEmpty ? "default model" : session.model,
-                        "effort: \(session.effortLevel)"
-                    ].joined(separator: " • "))
+                        "effort: \(session.effortLevel)",
+                        session.isReadOnly ? "read-only" : nil,
+                        session.usesApiCreditOverflow ? "Console credits" : nil
+                    ] as [String?]).compactMap(\.self).joined(separator: " • ")) { splitState.switchingSessionId = session.id }
+                    .buttonStyle(.plain)
+                    .disabled(session.status == .settled)
+                    .help("Switch model or effort")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                 }
@@ -142,6 +147,11 @@ struct PaneView: View {
             .lineLimit(1)
             Spacer(minLength: 4)
 
+            if let session, session.status != .settled, !session.isReadOnly {
+                Button(store.pendingExecutions[session.id] == nil ? "Execute" : "Handing Off…") { store.execute(session.id) }
+                    .disabled(store.pendingExecutions[session.id] != nil)
+                    .help("Write a short handoff of this plan and carry it out in a fresh Claude Sonnet session")
+            }
             if session != nil {
                 modeButton("Changes", "⇧⌘E", isOn: pane.mode == .diff) { splitState.toggleDiff(paneId) }
             }

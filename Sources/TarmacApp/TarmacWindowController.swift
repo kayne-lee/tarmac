@@ -16,6 +16,9 @@ final class WindowSplitState {
     private(set) var terminals: [UUID: [PaneTerminal]] = [:]
     var focusedPaneId: UUID
     var isCreatingSession = false
+    var isEditingConsoleCredits = false
+    /// The session whose model sheet is open.
+    var switchingSessionId: String?
     @ObservationIgnored var containerWidth: Double = 1000.0
 
     init(store: TarmacWorkspaceStore, initialSessionId: String? = nil) {
@@ -82,6 +85,21 @@ final class WindowSplitState {
     func toggleDiff(_ paneId: UUID? = nil) {
         guard let pane = rootNode.leaf(withId: paneId ?? focusedPaneId), pane.sessionId != nil else { return }
         updatePane(pane.id) { $0.mode = pane.mode == .diff ? .chat : .diff }
+    }
+
+    /// `Cmd+Shift+R`. Shows the reviewer in the pane the shortcut was used in.
+    func startReview() {
+        let paneId = focusedPaneId
+        guard let sessionId = selectedSessionId else { return NSSound.beep() }
+        Task {
+            guard let reviewId = await store.startReview(of: sessionId),
+                  rootNode.leaf(withId: paneId)?.sessionId == sessionId
+            else { return }
+            updatePane(paneId) {
+                $0.sessionId = reviewId
+                $0.mode = .chat
+            }
+        }
     }
 
     // MARK: - Terminals
