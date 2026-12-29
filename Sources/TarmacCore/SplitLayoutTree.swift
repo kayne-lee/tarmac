@@ -1,0 +1,206 @@
+import Foundation
+
+public enum SplitAxis: String, Codable, Sendable, Equatable {
+    case horizontal // Side-by-side columns (Cmd+D)
+    case vertical   // Top-and-bottom rows (Cmd+Shift+D)
+}
+
+public enum PaneDisplayMode: String, Codable, Sendable, Equatable {
+    case chat
+    case terminalShell   // Cmd+T: live Ghostty worktree companion shell
+    case terminalResume  // Cmd+Shift+T: turn-boundary --resume handoff in Ghostty
+}
+
+public enum DiffLayoutStyle: String, Sendable, Equatable {
+    case sideBySide
+    case unified
+}
+
+public struct PaneLeaf: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var sessionId: String?
+    public var mode: PaneDisplayMode
+
+    public init(
+        id: UUID = UUID(),
+        sessionId: String? = nil,
+        mode: PaneDisplayMode = .chat
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.mode = mode
+    }
+}
+
+public indirect enum SplitNode: Codable, Sendable, Equatable {
+    case leaf(PaneLeaf)
+    case split(id: UUID, axis: SplitAxis, ratio: Double, first: SplitNode, second: SplitNode)
+
+    public var allLeaves: [PaneLeaf] {
+        switch self {
+        case let .leaf(pane):
+            return [pane]
+        case let .split(_, _, _, first, second):
+            return first.allLeaves + second.allLeaves
+        }
+    }
+
+    public func leaf(withId id: UUID) -> PaneLeaf? {
+        allLeaves.first { $0.id == id }
+    }
+}
+
+/// Geometry guardrails keeping rendered chat, Markdown tables, and diffs readable.
+public enum SplitLayoutGuardrails {
+    public static let minimumPaneWidth: Double = 450.0
+    public static let sideBySideDiffMinWidth: Double = 600.0
+
+    /// Automatically falls back to unified diff rendering below 600pt pane width.
+    public static func diffLayoutStyle(forPaneWidth width: Double) -> DiffLayoutStyle {
+        width < sideBySideDiffMinWidth ? .unified : .sideBySide
+    }
+
+    /// Computes the minimum total horizontal width required so every leaf meets `>= 450pt`.
+    public static func minimumRequiredWidth(for node: SplitNode) -> Double {
+        switch node {
+        case .leaf:
+            return minimumPaneWidth
+        case let .split(_, axis, _, first, second):
+            switch axis {
+            case .horizontal:
+                return minimumRequiredWidth(for: first) + minimumRequiredWidth(for: second)
+            case .vertical:
+                return max(minimumRequiredWidth(for: first), minimumRequiredWidth(for: second))
+            }
+        }
+    }
+}
+
+public enum SplitLayoutError: Error, LocalizedError, Sendable, Equatable {
+    case paneNotFound(UUID)
+    case belowMinimumWidth(required: Double, available: Double)
+
+    public var errorDescription: String? {
+        switch self {
+        case .paneNotFound:
+            return "Target pane could not be found in split tree"
+        case let .belowMinimumWidth(required, available):
+            return "Cannot split horizontally: needs \(Int(required))pt (≥450pt/pane), only \(Int(available))pt available. Use Cmd+N for a new window."
+        }
+    }
+}
+
+/// Pure functional binary split tree engine for bounded splits, zoom, and terminal handoff.
+public enum SplitLayoutEngine {
+    public static func split(
+        root: SplitNode,
+        targetPaneId: UUID,
+        axis: SplitAxis,
+        newSessionId: String? = nil,
+        containerWidth: Double
+    ) throws -> (root: SplitNode, newPaneId: UUID) {
+        let newPane = PaneLeaf(sessionId: newSessionId, mode: .chat)
+        guard let proposed = inserting(newPane, nextTo: targetPaneId, axis: axis, in: root) else {
+            throw SplitLayoutError.paneNotFound(targetPaneId)
+        }
+
+        if axis == .horizontal {
+            let required = SplitLayoutGuardrails.minimumRequiredWidth(for: proposed)
+            if required > containerWidth {
+                throw SplitLayoutError.belowMinimumWidth(required: required, available: containerWidth)
+            }
+        }
+
+        return (proposed, newPane.id)
+    }
+
+    public static func close(root: SplitNode, paneId: UUID) -> SplitNode? {
+        switch root {
+        case let .leaf(pane):
+            return pane.id == paneId ? nil : root
+        case let .split(id, axis, ratio, first, second):
+            let newFirst = close(root: first, paneId: paneId)
+            let newSecond = close(root: second, paneId: paneId)
+            switch (newFirst, newSecond) {
+            case (nil, nil):
+                return nil
+            case let (remaining?, nil):
+                return remaining
+            case let (nil, remaining?):
+                return remaining
+            case let (f?, s?):
+                return .split(id: id, axis: axis, ratio: ratio, first: f, second: s)
+            }
+        }
+    }
+
+    public static func updatingLeaf(
+        in root: SplitNode,
+        paneId: UUID,
+        transform: (PaneLeaf) -> PaneLeaf
+    ) -> SplitNode {
+        switch root {
+        case let .leaf(pane):
+            return pane.id == paneId ? .leaf(transform(pane)) : root
+        case let .split(id, axis, ratio, first, second):
+            return .split(
+                id: id,
+                axis: axis,
+                ratio: ratio,
+                first: updatingLeaf(in: first, paneId: paneId, transform: transform),
+                second: updatingLeaf(in: second, paneId: paneId, transform: transform)
+            )
+        }
+    }
+
+    public static func toggleZoom(currentZoomedPaneId: UUID?, targetPaneId: UUID) -> UUID? {
+        currentZoomedPaneId == targetPaneId ? nil : targetPaneId
+    }
+
+    /// Generates the clean turn-boundary CLI `--resume` command for `Cmd+Shift+T`.
+    public static func resumeCommand(for session: SessionRecord) -> String {
+        switch session.provider {
+        case .claude:
+            if let nativeId = session.nativeSessionId, !nativeId.isEmpty {
+                return "claude --resume \(shellQuoted(nativeId))"
+            }
+            return "claude"
+        case .codex:
+            if let nativeId = session.nativeSessionId, !nativeId.isEmpty {
+                return "codex resume \(shellQuoted(nativeId))"
+            }
+            return "codex"
+        }
+    }
+
+    private static func inserting(
+        _ newPane: PaneLeaf,
+        nextTo targetId: UUID,
+        axis: SplitAxis,
+        in node: SplitNode
+    ) -> SplitNode? {
+        switch node {
+        case let .leaf(existing):
+            guard existing.id == targetId else { return nil }
+            return .split(
+                id: UUID(),
+                axis: axis,
+                ratio: 0.5,
+                first: .leaf(existing),
+                second: .leaf(newPane)
+            )
+        case let .split(id, existingAxis, ratio, first, second):
+            if let updatedFirst = inserting(newPane, nextTo: targetId, axis: axis, in: first) {
+                return .split(id: id, axis: existingAxis, ratio: ratio, first: updatedFirst, second: second)
+            }
+            if let updatedSecond = inserting(newPane, nextTo: targetId, axis: axis, in: second) {
+                return .split(id: id, axis: existingAxis, ratio: ratio, first: first, second: updatedSecond)
+            }
+            return nil
+        }
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+}
