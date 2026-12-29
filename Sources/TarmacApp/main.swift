@@ -7,7 +7,7 @@ import TarmacCore
 @MainActor
 final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
-    private let workspaceStore = TarmacWorkspaceStore()
+    private lazy var workspaceStore = TarmacWorkspaceStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -34,6 +34,24 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        try? workspaceStore.workflow?.stopAllProcesses()
+    }
+
+    @objc private func newSession(_ sender: Any?) {
+        workspaceStore.isCreatingSession = true
+    }
+
+    @objc private func allowApproval(_ sender: Any?) { resolveFirstApproval(allow: true) }
+    @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
+
+    private func resolveFirstApproval(allow: Bool) {
+        guard let sessionId = workspaceStore.selectedSessionId,
+              let approval = workspaceStore.snapshot.pendingApprovalsBySessionId[sessionId]?.first
+        else { return NSSound.beep() }
+        workspaceStore.resolveApproval(approval, allow: allow)
+    }
+
     @objc private func jumpToNextAttentionSession(_ sender: Any?) {
         workspaceStore.jumpToNextAttentionSession()
     }
@@ -51,6 +69,25 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(shiftItem("New Session…", #selector(newSession(_:)), "n"))
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // Without an Edit menu, ⌘C, ⌘V and ⌘A do nothing in text fields.
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
         let inboxMenuItem = NSMenuItem()
         let inboxMenu = NSMenu(title: "Inbox")
         let nextItem = NSMenuItem(
@@ -61,10 +98,21 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         nextItem.keyEquivalentModifierMask = [.command, .shift]
         nextItem.target = self
         inboxMenu.addItem(nextItem)
+        let allowItem = NSMenuItem(title: "Allow Request", action: #selector(allowApproval(_:)), keyEquivalent: "y")
+        allowItem.target = self
+        inboxMenu.addItem(allowItem)
+        inboxMenu.addItem(shiftItem("Deny Request", #selector(denyApproval(_:)), "y"))
         inboxMenuItem.submenu = inboxMenu
         mainMenu.addItem(inboxMenuItem)
 
         NSApp.mainMenu = mainMenu
+    }
+
+    private func shiftItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = [.command, .shift]
+        item.target = self
+        return item
     }
 }
 
@@ -78,13 +126,7 @@ struct TarmacShellView: View {
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
             } detail: {
                 if let session = store.selectedSession {
-                    SessionDetailPlaceholderView(
-                        session: session,
-                        pendingApprovals: store.snapshot.pendingApprovalsBySessionId[session.id] ?? [],
-                        onResolveApproval: { approval, allow in
-                            store.resolveApproval(approval, allow: allow)
-                        }
-                    )
+                    SessionView(store: store, session: session)
                 } else {
                     VStack(spacing: 12) {
                         Image(systemName: "airplane.departure")
@@ -99,6 +141,7 @@ struct TarmacShellView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(.quaternary, in: Capsule())
+                        Button("New Session ⇧⌘N") { store.isCreatingSession = true }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -110,50 +153,19 @@ struct TarmacShellView: View {
                 onImportT3: { store.importFromT3Code() }
             )
         }
+        .sheet(isPresented: $store.isCreatingSession) {
+            NewSessionSheet(store: store) { store.selectedSessionId = $0 }
+        }
     }
 }
 
-struct SessionDetailPlaceholderView: View {
-    let session: SessionRecord
-    let pendingApprovals: [PendingApprovalRecord]
-    let onResolveApproval: (PendingApprovalRecord, Bool) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(session.title)
-                        .font(.title2.bold())
-                    Text("\(session.provider.rawValue) • \(session.model) • effort: \(session.effortLevel)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(session.attentionBucket.rawValue)
-                    .font(.caption.monospaced())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
-            }
-
-            if !pendingApprovals.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Pending Approvals")
-                        .font(.headline)
-                    ForEach(pendingApprovals, id: \.id) { approval in
-                        InlineApprovalCard(approval: approval) { allow in
-                            onResolveApproval(approval, allow)
-                        }
-                    }
-                }
-            }
-
-            Divider()
-            Spacer()
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
+// A second instance would treat the first one's running agents and dev servers as crash leftovers.
+let lockPath = (TarmacDatabase.defaultPath() as NSString).deletingLastPathComponent
+try? FileManager.default.createDirectory(atPath: lockPath, withIntermediateDirectories: true)
+let instanceLock = open(lockPath + "/tarmac.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+guard instanceLock == -1 || flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
+    print("Tarmac is already running.")
+    exit(1)
 }
 
 let app = NSApplication.shared

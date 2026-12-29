@@ -220,7 +220,7 @@ public final class WorktreeSandbox: Sendable {
         return result.stdout
     }
 
-    private func requireClean(_ worktree: WorktreeRecord) throws {
+    func requireClean(_ worktree: WorktreeRecord) throws {
         guard try git(["status", "--porcelain"], in: worktree.path).isEmpty else {
             throw WorktreeSandboxError.uncommittedChanges(path: worktree.path)
         }

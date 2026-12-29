@@ -51,6 +51,7 @@ public struct LaunchSessionRequest: Sendable {
 /// extraction seam for an out-of-process helper in v1.1 if ever required.
 public protocol SessionSupervisor: Actor {
     func launch(_ request: LaunchSessionRequest) async throws
+    /// Starts or resumes the session first when it is not running.
     func sendPrompt(sessionId: String, prompt: String) async throws
     func resolveApproval(sessionId: String, requestId: String, allow: Bool) async throws
     /// Stops the current turn but keeps the session.

@@ -75,10 +75,104 @@ struct AttentionInboxTests {
         #expect(AttentionInboxNavigator.nextActionableSessionId(from: snapshot, after: "s-review-1") == "s-needs-1")
 
         // Resolving the pending approval inline transitions s-needs-1 back to Working
-        try db.resolveApprovalInStore(approvalId: approval.id, allow: true)
+        try db.closeApprovals(sessionId: sNeeds1.id, requestId: "req-1", as: .allowed)
+        try db.syncApprovalState(sessionId: sNeeds1.id)
         let afterResolve = try db.fetchAttentionInboxSnapshot()
         #expect(afterResolve.needsYou.isEmpty)
         #expect(afterResolve.working.map(\.id).contains("s-needs-1"))
         #expect(AttentionInboxNavigator.nextActionableSessionId(from: afterResolve, after: nil) == "s-review-1")
+    }
+
+    @Test("Projects quota at the current pace and drops windows that already reset")
+    func quotaPace() {
+        let now = Date()
+        var quota = QuotaSnapshotRecord(
+            provider: .claude, fiveHourUtilization: 0.4, resetsAt: now.addingTimeInterval(2.5 * 3600), capturedAt: now
+        )
+        #expect(quota.fiveHourWindow(at: now)?.projectedUtilization(at: now) == 0.8)
+        #expect(quota.fiveHourWindow(at: now.addingTimeInterval(3 * 3600)) == nil)
+        #expect(quota.sevenDayWindow(at: now) == nil)
+        quota.resetsAt = now.addingTimeInterval(QuotaWindow.fiveHours)
+        #expect(quota.fiveHourWindow(at: now)?.projectedUtilization(at: now) == nil)
+    }
+
+    @Test("Create, prompt, approve and settle move the session through the buckets", .timeLimit(.minutes(1)))
+    func runsSessionEndToEnd() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-flow-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let repo = dir.appendingPathComponent("repo").path
+        try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        for args in [
+            ["init", "-q", "-b", "main"],
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]
+        ] {
+            _ = try ProcessGroupReaper.runCommand(executable: "/usr/bin/git", arguments: args, workingDirectory: repo)
+        }
+        // Asks for approval, writes a file with its port once allowed, then ends the turn.
+        let cli = dir.appendingPathComponent("claude").path
+        try #"""
+        #!/bin/sh
+        echo '{"type":"system","session_id":"native-1"}'
+        while read -r prompt; do
+          echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}'
+          read -r reply
+          echo "$PORT_BASE" > out.txt
+          echo '{"type":"result","result":"done","usage":{"output_tokens":1}}'
+        done
+        """#.write(toFile: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli)
+
+        let db = try TarmacDatabase(path: dir.appendingPathComponent("t.sqlite").path)
+        let supervisor = LocalSessionSupervisor(
+            database: db, claudeDriver: ClaudeStreamDriver(database: db, claudeExecutable: cli)
+        )
+        let workflow = SessionWorkflow(
+            database: db,
+            supervisor: supervisor,
+            sandbox: WorktreeSandbox(database: db, worktreesBaseDirectory: dir.appendingPathComponent("wt").path)
+        )
+        let project = try workflow.openProject(at: repo)
+        #expect(try workflow.openProject(at: repo).id == project.id)
+        let id = try await workflow.createSession(
+            in: project, title: "Fix it", provider: .claude, model: "", effortLevel: "medium", usesWorktree: true
+        ).id
+        func bucket() throws -> AttentionBucket? { try db.fetchSession(id: id)?.attentionBucket }
+
+        try await supervisor.sendPrompt(sessionId: id, prompt: "go")
+        for await event in supervisor.events() { if case .approvalRequested = event { break } }
+        #expect(try bucket() == .needsYou)
+        try await supervisor.resolveApproval(sessionId: id, requestId: "r1", allow: true)
+        for await event in supervisor.events() { if case .turnCompleted = event { break } }
+        #expect(try bucket() == .readyToReview)
+        #expect(try db.fetchMessages(sessionId: id).map(\.role) == ["user", "assistant"])
+
+        let path = try db.launchRequest(sessionId: id).workingDirectory
+        #expect(try String(contentsOfFile: path + "/out.txt", encoding: .utf8) == "10000\n")
+
+        // Unsaved work stops the settle before the agent is ended.
+        await #expect(throws: WorktreeSandboxError.self) { try await workflow.settle(sessionId: id) }
+        #expect(await supervisor.isActive(sessionId: id))
+        try await workflow.settle(sessionId: id, force: true)
+        #expect(try bucket() == .done)
+        #expect(await !supervisor.isActive(sessionId: id))
+        #expect(!FileManager.default.fileExists(atPath: path))
+        await #expect(throws: SessionWorkflowError.self) { try await supervisor.sendPrompt(sessionId: id, prompt: "x") }
+    }
+
+    @Test("A restart clears running state and unanswerable approvals")
+    func recoversAfterRestart() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-rec-\(UUID()).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let db = try TarmacDatabase(path: path)
+        try db.upsertProject(ProjectRecord(id: "p", name: "P", rootPath: "/tmp/p"))
+        try db.upsertSession(SessionRecord(
+            id: "s", projectId: "p", title: "S", provider: .claude, model: "", status: .waitingApproval, attentionBucket: .needsYou
+        ))
+        try db.upsertApproval(PendingApprovalRecord(
+            sessionId: "s", requestId: "r", toolName: "Bash", summary: "x", rawPayloadJson: "{}"
+        ))
+        try SessionWorkflow(database: db, supervisor: LocalSessionSupervisor(database: db)).recoverAfterRestart()
+        #expect(try db.fetchPendingApprovals().isEmpty)
+        #expect(try db.fetchSession(id: "s")?.attentionBucket == .readyToReview)
     }
 }

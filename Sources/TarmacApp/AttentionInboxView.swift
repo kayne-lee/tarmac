@@ -124,24 +124,25 @@ struct AttentionInboxView: View {
 
 struct InlineApprovalCard: View {
     let approval: PendingApprovalRecord
+    var showsShortcuts = false
     let onResolve: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(approval.summary)
                 .font(.caption.monospaced())
-                .lineLimit(2)
-                .foregroundStyle(.primary)
+                .lineLimit(showsShortcuts ? 12 : 2)
+                .help(approval.summary)
 
             HStack(spacing: 8) {
-                Button("Allow") {
+                Button(showsShortcuts ? "Allow ⌘Y" : "Allow") {
                     onResolve(true)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(.green)
 
-                Button("Deny") {
+                Button(showsShortcuts ? "Deny ⇧⌘Y" : "Deny") {
                     onResolve(false)
                 }
                 .buttonStyle(.bordered)
