@@ -1,0 +1,81 @@
+import Foundation
+import GRDB
+import Observation
+import TarmacCore
+
+/// Shared reactive store across all Tarmac windows backed by GRDB `ValueObservation`.
+@MainActor
+@Observable
+final class TarmacWorkspaceStore {
+    private(set) var snapshot = AttentionInboxSnapshot()
+    private(set) var statusBanner: String?
+    var selectedSessionId: String?
+
+    private(set) var database: TarmacDatabase?
+    private(set) var supervisor: LocalSessionSupervisor?
+    private var observationCancellable: AnyDatabaseCancellable?
+
+    init() {
+        do {
+            let db = try TarmacDatabase(path: TarmacDatabase.defaultPath())
+            let sup = LocalSessionSupervisor(database: db)
+            let initialSnapshot = try db.fetchAttentionInboxSnapshot()
+            self.database = db
+            self.supervisor = sup
+            self.snapshot = initialSnapshot
+            self.observationCancellable = db.observeAttentionInbox(
+                onError: { [weak self] error in
+                    self?.statusBanner = "DB Error: \(error.localizedDescription)"
+                },
+                onChange: { [weak self] newSnapshot in
+                    // Zero background focus-stealing: never overwrite selectedSessionId automatically.
+                    self?.snapshot = newSnapshot
+                }
+            )
+        } catch {
+            self.statusBanner = "Failed to open Tarmac DB: \(error.localizedDescription)"
+        }
+    }
+
+    var selectedSession: SessionRecord? {
+        guard let selectedSessionId else { return nil }
+        return snapshot.session(withId: selectedSessionId)
+    }
+
+    /// `Cmd+Shift+U` — jumps directly to the next `Needs You` or `Ready to Review` session.
+    func jumpToNextAttentionSession() {
+        if let nextId = AttentionInboxNavigator.nextActionableSessionId(
+            from: snapshot,
+            after: selectedSessionId
+        ) {
+            selectedSessionId = nextId
+        }
+    }
+
+    /// Inline 1-keystroke `[Allow]` / `[Deny]` approval resolution without stealing focus.
+    func resolveApproval(_ approval: PendingApprovalRecord, allow: Bool) {
+        if let database {
+            try? database.resolveApprovalInStore(approvalId: approval.id, allow: allow)
+        }
+        if let supervisor {
+            Task {
+                try? await supervisor.resolveApproval(
+                    sessionId: approval.sessionId,
+                    requestId: approval.requestId,
+                    allow: allow
+                )
+            }
+        }
+    }
+
+    func importFromT3Code() {
+        guard let database else { return }
+        let importer = T3CodeImporter(database: database)
+        do {
+            let result = try importer.importFromT3()
+            statusBanner = "Imported \(result.importedProjects.count) projects, \(result.importedSessions.count) sessions in \(Int(result.elapsedMilliseconds))ms (read-only)"
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+    }
+}
