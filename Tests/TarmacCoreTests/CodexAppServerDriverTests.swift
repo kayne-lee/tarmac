@@ -9,9 +9,11 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
     private var starts = 0
     private var continuation: AsyncStream<String>.Continuation?
     private let answersInitialize: Bool
+    private let holdsTurn: Bool
 
-    init(answersInitialize: Bool = true) {
+    init(answersInitialize: Bool = true, holdsTurn: Bool = false) {
         self.answersInitialize = answersInitialize
+        self.holdsTurn = holdsTurn
     }
 
     func start() async throws -> AsyncStream<String> {
@@ -45,20 +47,27 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
         switch method {
         case "initialize" where answersInitialize:
             reply(#"{"userAgent":"codex-mock"}"#)
-        case "thread/start", "thread/resume":
+        case "thread/start":
             reply(#"{"thread":{"id":"codex-thr-1"}}"#)
+        case "thread/resume":
+            reply(#"{"thread":{"id":"codex-thr-1"}}"#)
+            emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"old","tokenUsage":{"total":{"inputTokens":8000,"cachedInputTokens":0,"outputTokens":90},"last":{"inputTokens":8000,"outputTokens":90}}}}"#)
         case "thread/list":
             reply(#"{"data":[{"id":"codex-thr-1"},{"id":"codex-thr-2"}]}"#)
         case "turn/interrupt", "thread/unsubscribe":
             reply("{}")
         case "turn/start":
             reply(#"{"turn":{"id":"turn-1"}}"#)
+            guard !holdsTurn else { return }
             emit(#"{"method":"turn/started","params":{"threadId":"codex-thr-1","turn":{"id":"turn-1"}}}"#)
             emit(#"{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thr-1","command":"swift test"}}"#)
             emit(#"{"id":1,"method":"item/tool/requestUserInput","params":{"threadId":"codex-thr-1"}}"#)
             emit(#"{"id":2,"method":"item/permissions/requestApproval","params":{"threadId":"codex-thr-1","permissions":{"network":{"enabled":true}}}}"#)
             emit(#"{"method":"item/agentMessage/delta","params":{"threadId":"codex-thr-1","itemId":"a","delta":"Running tests..."}}"#)
-            emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":900,"cachedInputTokens":700,"outputTokens":40},"last":{"inputTokens":500}}}}"#)
+            emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":400,"cachedInputTokens":300,"outputTokens":10},"last":{"inputTokens":400,"cachedInputTokens":300,"outputTokens":10}}}}"#)
+            for _ in 1...2 {
+                emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":900,"cachedInputTokens":700,"outputTokens":40},"last":{"inputTokens":500,"cachedInputTokens":400,"outputTokens":30}}}}"#)
+            }
             emit(#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":1798567200},"secondary":{"usedPercent":60,"windowDurationMins":10080}}}}"#)
         default:
             break
@@ -128,6 +137,28 @@ struct CodexAppServerDriverTests {
             let quota = try #require(try db.latestQuotaSnapshot(provider: .codex))
             #expect(quota.fiveHourUtilization == 0.01)
             #expect(quota.sevenDayUtilization == 0.6)
+        }
+    }
+
+    @Test("After a resume, a stop works at once and only the new turn is billed", .timeLimit(.minutes(1)))
+    func resumesThread() async throws {
+        try await withDriver(MockCodexTransport(holdsTurn: true)) { driver, transport, db, request in
+            var resume = request
+            resume.nativeSessionId = "codex-thr-1"
+            try await driver.launchSession(resume)
+            await #expect(throws: CodexDriverError.self) { try await driver.launchSession(resume) }
+            try await driver.sendPrompt(sessionId: "s", prompt: "go")
+            try await driver.interrupt(sessionId: "s")
+            #expect(transport.recordedMessages.last?.contains(#""turnId":"turn-1""#) == true)
+
+            transport.emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":9000,"cachedInputTokens":0,"outputTokens":95},"last":{"inputTokens":1000,"outputTokens":5}}}}"#)
+            transport.emit(#"{"method":"turn/completed","params":{"threadId":"codex-thr-1","turn":{"id":"turn-1","status":"interrupted"}}}"#)
+            for await event in driver.eventStream {
+                guard case let .turnCompleted(_, _, failed) = event else { continue }
+                #expect(!failed)
+                break
+            }
+            #expect(try db.fetchMessages(sessionId: "s").last?.inputTokens == 1000)
         }
     }
 

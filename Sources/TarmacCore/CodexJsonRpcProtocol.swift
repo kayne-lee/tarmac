@@ -52,7 +52,7 @@ public enum CodexServerMessage: Sendable, Equatable {
     case textDelta(threadId: String?, itemId: String?, delta: String)
     case turnStarted(threadId: String?, turnId: String)
     case turnCompleted(threadId: String?, status: String, errorMessage: String?)
-    case tokenUsage(threadId: String?, contextTokens: Int, total: CodexTokenUsage)
+    case tokenUsage(threadId: String?, total: CodexTokenUsage, last: CodexTokenUsage)
     case rateLimits(QuotaSnapshotRecord)
     case notification(method: String)
 }
@@ -296,17 +296,17 @@ public enum CodexRpcCodec {
 
             case "thread/tokenUsage/updated":
                 guard let usage = params["tokenUsage"] as? [String: Any],
-                      let total = usage["total"] as? [String: Any]
+                      let total = usage["total"] as? [String: Any],
+                      let last = usage["last"] as? [String: Any]
                 else { break }
-                return .tokenUsage(
-                    threadId: threadId,
-                    contextTokens: (usage["last"] as? [String: Any])?["inputTokens"] as? Int ?? 0,
-                    total: CodexTokenUsage(
-                        inputTokens: total["inputTokens"] as? Int ?? 0,
-                        cachedInputTokens: total["cachedInputTokens"] as? Int ?? 0,
-                        outputTokens: total["outputTokens"] as? Int ?? 0
+                func tokens(_ counts: [String: Any]) -> CodexTokenUsage {
+                    CodexTokenUsage(
+                        inputTokens: counts["inputTokens"] as? Int ?? 0,
+                        cachedInputTokens: counts["cachedInputTokens"] as? Int ?? 0,
+                        outputTokens: counts["outputTokens"] as? Int ?? 0
                     )
-                )
+                }
+                return .tokenUsage(threadId: threadId, total: tokens(total), last: tokens(last))
 
             case "account/rateLimits/updated":
                 guard let limits = params["rateLimits"] as? [String: Any],

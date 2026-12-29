@@ -145,6 +145,7 @@ public final class TarmacDatabase: Sendable {
         migrator.registerMigration("v4_live_telemetry") { db in
             try db.alter(table: "sessions") { t in
                 t.add(column: "contextTokens", .integer).notNull().defaults(to: 0)
+                t.add(column: "nativeCostUsd", .double)
             }
             try db.alter(table: "quota_snapshots") { t in
                 t.add(column: "sevenDayResetsAt", .datetime)

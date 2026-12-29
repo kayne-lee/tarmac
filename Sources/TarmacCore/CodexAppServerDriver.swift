@@ -5,6 +5,7 @@ public enum CodexDriverError: Error, LocalizedError, Sendable {
     case notConnected
     case rpcError(String)
     case threadNotMapped(String)
+    case alreadyRunning(String)
 
     public var errorDescription: String? {
         switch self {
@@ -14,6 +15,8 @@ public enum CodexDriverError: Error, LocalizedError, Sendable {
             return "Codex JSON-RPC error: \(msg)"
         case let .threadNotMapped(sessionId):
             return "No Codex thread mapped for session '\(sessionId)'"
+        case let .alreadyRunning(sessionId):
+            return "Codex session '\(sessionId)' is already running"
         }
     }
 }
@@ -66,10 +69,10 @@ public actor CodexAppServerDriver {
         let threadId: String
         let effort: String
         var turnId: String?
+        var finishedTurnId: String?
         var turnText = ""
         var lastItemId: String?
-        var usage: CodexTokenUsage?
-        var usageAtTurnStart: CodexTokenUsage?
+        var turnUsage = CodexTokenUsage()
     }
 
     private struct ServerRequest {
@@ -84,6 +87,8 @@ public actor CodexAppServerDriver {
     private var connection: Task<Void, Error>?
     private var pendingResponses: [String: CheckedContinuation<String?, Error>] = [:]
     private var threads: [String: ActiveThread] = [:]
+    /// Latest running total by thread id. Codex sends one before a resumed thread is in `threads`.
+    private var totalUsage: [String: CodexTokenUsage] = [:]
     private var serverRequests: [String: ServerRequest] = [:]
 
     private let eventContinuation: AsyncStream<AgentSessionEvent>.Continuation
@@ -126,8 +131,10 @@ public actor CodexAppServerDriver {
 
     @discardableResult
     public func launchSession(_ request: LaunchSessionRequest) async throws -> String {
+        guard threads[request.sessionId] == nil else { throw CodexDriverError.alreadyRunning(request.sessionId) }
         try await connectAndInitialize()
 
+        let server = connection
         let rpcId = allocateRpcId()
         let data: Data
         if let existingThreadId = request.nativeSessionId, !existingThreadId.isEmpty {
@@ -147,9 +154,12 @@ public actor CodexAppServerDriver {
             )
         }
 
-        guard let threadId = try await Self.extractThreadId(fromResultJson: call(rpcId, data)) else {
+        guard let threadId = try await Self.extractId(of: "thread", fromResultJson: call(rpcId, data)) else {
             throw CodexDriverError.rpcError("The server did not return a thread id")
         }
+        // The server can die between its answer and this line.
+        guard server != nil, connection == server else { throw CodexDriverError.notConnected }
+        guard threads[request.sessionId] == nil else { throw CodexDriverError.alreadyRunning(request.sessionId) }
         threads[request.sessionId] = ActiveThread(threadId: threadId, effort: request.effortLevel)
         try database?.updateSession(id: request.sessionId) { $0.nativeSessionId = threadId }
         return threadId
@@ -168,12 +178,23 @@ public actor CodexAppServerDriver {
     public func sendPrompt(sessionId: String, prompt: String) async throws {
         let thread = try activeThread(sessionId)
         let rpcId = allocateRpcId()
-        _ = try await call(rpcId, CodexRpcCodec.encodeTurnStart(
+        let result = try await call(rpcId, CodexRpcCodec.encodeTurnStart(
             id: rpcId,
             threadId: thread.threadId,
             prompt: prompt,
             effort: thread.effort
         ))
+        guard let turnId = Self.extractId(of: "turn", fromResultJson: result) else { return }
+        guard let current = threads[sessionId], current.threadId == thread.threadId else {
+            // Terminated while the turn was starting: do not leave it editing files.
+            let stopId = allocateRpcId()
+            _ = try? await call(stopId, CodexRpcCodec.encodeTurnInterrupt(id: stopId, threadId: thread.threadId, turnId: turnId))
+            throw CodexDriverError.threadNotMapped(sessionId)
+        }
+        // `turn/started` comes later, and an interrupt must work before it does.
+        if current.finishedTurnId != turnId {
+            threads[sessionId]?.turnId = turnId
+        }
     }
 
     public func resolveApproval(
@@ -259,6 +280,7 @@ public actor CodexAppServerDriver {
         }
         pendingResponses.removeAll()
         serverRequests.removeAll()
+        totalUsage.removeAll()
     }
 
     /// The server exited on its own. Every session it hosted ends with it; the next launch reconnects.
@@ -339,15 +361,21 @@ public actor CodexAppServerDriver {
             eventContinuation.yield(.textDelta(sessionId: sessionId, delta: text))
 
         case let .turnStarted(threadId, turnId):
-            guard let sessionId = sessionId(forThread: threadId), let thread = threads[sessionId] else { return }
-            threads[sessionId]?.turnId = turnId
-            threads[sessionId]?.usageAtTurnStart = thread.usage
-
-        case let .tokenUsage(threadId, contextTokens, total):
             guard let sessionId = sessionId(forThread: threadId) else { return }
-            threads[sessionId]?.usage = total
-            if contextTokens > 0 {
-                try? database?.updateSession(id: sessionId) { $0.contextTokens = contextTokens }
+            threads[sessionId]?.turnId = turnId
+
+        case let .tokenUsage(threadId, total, last):
+            // Codex repeats an unchanged total, for example with new rate limits.
+            guard let threadId, totalUsage.updateValue(total, forKey: threadId) != total,
+                  let sessionId = sessionId(forThread: threadId)
+            else { return }
+            if threads[sessionId]?.turnId != nil {
+                threads[sessionId]?.turnUsage.inputTokens += last.inputTokens
+                threads[sessionId]?.turnUsage.cachedInputTokens += last.cachedInputTokens
+                threads[sessionId]?.turnUsage.outputTokens += last.outputTokens
+            }
+            if last.inputTokens > 0 {
+                try? database?.updateSession(id: sessionId) { $0.contextTokens = last.inputTokens }
             }
 
         case let .turnCompleted(threadId, status, errorMessage):
@@ -363,39 +391,30 @@ public actor CodexAppServerDriver {
     }
 
     private func finishTurn(_ thread: ActiveThread, sessionId: String, status: String, errorMessage: String?) {
-        let total = thread.usage ?? CodexTokenUsage()
-        let before = thread.usageAtTurnStart ?? CodexTokenUsage()
-        let cached = max(0, total.cachedInputTokens - before.cachedInputTokens)
-        let output = max(0, total.outputTokens - before.outputTokens)
-        if !thread.turnText.isEmpty || output > 0 {
+        let usage = thread.turnUsage
+        if !thread.turnText.isEmpty || usage.outputTokens > 0 {
             try? database?.appendMessage(MessageRecord(
                 sessionId: sessionId,
                 role: "assistant",
                 content: thread.turnText,
-                inputTokens: max(0, total.inputTokens - before.inputTokens - cached),
-                cacheReadTokens: cached,
-                outputTokens: output
+                inputTokens: max(0, usage.inputTokens - usage.cachedInputTokens),
+                cacheReadTokens: usage.cachedInputTokens,
+                outputTokens: usage.outputTokens
             ))
         }
         if let errorMessage {
             try? database?.appendMessage(MessageRecord(sessionId: sessionId, role: "system", content: errorMessage))
         }
         threads[sessionId]?.turnText = ""
+        threads[sessionId]?.turnUsage = CodexTokenUsage()
+        threads[sessionId]?.finishedTurnId = thread.turnId
         threads[sessionId]?.turnId = nil
         eventContinuation.yield(.turnCompleted(sessionId: sessionId, costUsd: 0, failed: status == "failed"))
     }
 
-    private static func extractThreadId(fromResultJson json: String?) -> String? {
-        guard let json,
-              let data = json.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
-        if let thread = dict["thread"] as? [String: Any], let id = thread["id"] as? String {
-            return id
-        }
-        return (dict["threadId"] as? String) ?? (dict["id"] as? String)
+    private static func extractId(of object: String, fromResultJson json: String?) -> String? {
+        let result = json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        return (result?[object] as? [String: Any])?["id"] as? String
     }
 
     private static func extractThreadIds(fromListJson json: String?) -> [String] {
