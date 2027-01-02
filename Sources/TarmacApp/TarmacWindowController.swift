@@ -14,7 +14,9 @@ final class WindowSplitState {
     private(set) var rootNode: SplitNode
     private(set) var zoomedPaneId: UUID?
     private(set) var terminals: [UUID: [PaneTerminal]] = [:]
-    var focusedPaneId: UUID
+    var focusedPaneId: UUID {
+        didSet { if focusedPaneId != oldValue { registry.releaseKeyboard(oldValue) } }
+    }
     var isCreatingSession = false
     var isEditingConsoleCredits = false
     /// The session whose model sheet is open.
@@ -36,6 +38,29 @@ final class WindowSplitState {
 
     func showsFocus(on paneId: UUID) -> Bool {
         focusedPaneId == paneId && rootNode.allLeaves.count > 1
+    }
+
+    /// The request `Cmd+Y` answers. Nil unless its card is on screen.
+    var visibleApproval: PendingApprovalRecord? {
+        guard let pane = rootNode.leaf(withId: focusedPaneId), pane.mode == .chat, let sessionId = pane.sessionId,
+              zoomedPaneId == nil || zoomedPaneId == pane.id
+        else { return nil }
+        return store.snapshot.pendingApprovalsBySessionId[sessionId]?.first
+    }
+
+    /// `Cmd+Option+Arrow`. Leaves zoom, as the pane to go to is hidden by it.
+    func focusPane(_ direction: PaneDirection) {
+        guard let next = SplitLayoutEngine.neighbor(of: focusedPaneId, towards: direction, in: rootNode) else { return NSSound.beep() }
+        zoomedPaneId = nil
+        focusedPaneId = next
+    }
+
+    /// `Option+Tab`.
+    func focusNextPane() {
+        let ids = rootNode.allLeaves.map(\.id)
+        guard ids.count > 1, let index = ids.firstIndex(of: focusedPaneId) else { return NSSound.beep() }
+        zoomedPaneId = nil
+        focusedPaneId = ids[(index + 1) % ids.count]
     }
 
     /// Lists report nil when a row moves between sections; that must not empty the pane.
@@ -190,11 +215,13 @@ final class WindowSplitState {
     }
 
     private func updatePane(_ paneId: UUID, _ change: (inout PaneLeaf) -> Void) {
+        let oldMode = rootNode.leaf(withId: paneId)?.mode
         rootNode = SplitLayoutEngine.updatingLeaf(in: rootNode, paneId: paneId) { pane in
             var copy = pane
             change(&copy)
             return copy
         }
+        if rootNode.leaf(withId: paneId)?.mode != oldMode { registry.releaseKeyboard(paneId) }
     }
 }
 

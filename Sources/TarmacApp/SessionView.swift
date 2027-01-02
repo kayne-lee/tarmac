@@ -7,6 +7,7 @@ struct SessionView: View {
     let session: SessionRecord
     /// True in the focused pane, unless a terminal or the changes cover the chat.
     let hasFocus: Bool
+    let hasKeyboard: () -> Bool
 
     @State private var messages: [MessageRecord] = []
     @FocusState private var isComposerFocused: Bool
@@ -38,7 +39,11 @@ struct SessionView: View {
             }
         }
         .onChange(of: session.id) { messages = [] }
-        .onChange(of: hasFocus) { isComposerFocused = hasFocus }
+        .onChange(of: hasFocus) {
+            // A click on the transcript focused this pane; taking the keyboard would drop the text selection.
+            if hasFocus, hasKeyboard() { return }
+            isComposerFocused = hasFocus
+        }
     }
 
     private var draft: String {

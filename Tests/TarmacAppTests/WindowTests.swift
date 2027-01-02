@@ -165,6 +165,74 @@ struct WindowTests {
         }
     }
 
+    private func focusable(_ view: NSView) -> [NSView] {
+        (view.acceptsFirstResponder ? [view] : []) + view.subviews.flatMap(focusable)
+    }
+
+    @Test("The keyboard never stays in a hidden terminal or an unfocused pane", .timeLimit(.minutes(1)))
+    func movesKeyboard() async throws {
+        try await withStore { store, _ in
+            let database = try #require(store.database)
+            try database.appendMessage(MessageRecord(
+                sessionId: "b", role: "assistant", content: String(repeating: "Selectable words in the transcript. ", count: 60)
+            ))
+            let controller = open(store, "a")
+            let window = try #require(controller.window), state = controller.splitState
+            let first = state.focusedPaneId
+            state.toggleShell()
+            await waitUntil { window.firstResponder is TerminalView }
+            state.toggleDiff()
+            #expect(!state.registry.hasKeyboard(first))
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(!(window.firstResponder is TerminalView))
+
+            // Back in the shell, the focus moves by keyboard to the prompt of another pane and back.
+            state.toggleShell()
+            await waitUntil { window.firstResponder is TerminalView }
+            state.splitFocused(axis: .horizontal)
+            let second = state.focusedPaneId
+            state.select("b")
+            await waitUntil { state.registry.hasKeyboard(second) }
+            state.focusPane(.left)
+            #expect(state.focusedPaneId == first)
+            await waitUntil { window.firstResponder is TerminalView }
+            state.focusNextPane()
+            #expect(state.focusedPaneId == second)
+            await waitUntil { state.registry.hasKeyboard(second) }
+
+            // Clicking the transcript of an unfocused pane keeps the keyboard, and so the selection, there.
+            state.focusNextPane()
+            await waitUntil { window.firstResponder is TerminalView }
+            let pane = state.registry.view(for: second, splitState: state)
+            // The text view that SwiftUI lays over selectable text; a click makes it first responder.
+            let transcript = try #require(focusable(pane).first { !($0 is NSControl) && $0.frame.width > 300 })
+            window.makeFirstResponder(transcript)
+            #expect(state.focusedPaneId == second)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(window.firstResponder === transcript)
+            controller.close()
+        }
+    }
+
+    @Test("Shortcuts only answer a request whose card is on screen", .timeLimit(.minutes(1)))
+    func gatesApprovals() async throws {
+        try await withStore { store, _ in
+            try store.database?.upsertApproval(PendingApprovalRecord(
+                id: "x", sessionId: "a", requestId: "r", toolName: "Bash", summary: "ls", rawPayloadJson: "{}"
+            ))
+            await waitUntil { store.snapshot.pendingApprovalsBySessionId["a"] != nil }
+            let state = WindowSplitState(store: store, initialSessionId: "a")
+            #expect(state.visibleApproval?.id == "x")
+            state.toggleDiff()
+            #expect(state.visibleApproval == nil)
+            state.toggleDiff()
+            state.toggleZoomFocusedPane()
+            #expect(state.visibleApproval?.id == "x")
+            state.select("b")
+            #expect(state.visibleApproval == nil)
+        }
+    }
+
     @Test("Menu shortcuts work while a terminal has the keyboard", .timeLimit(.minutes(1)))
     func menuBeatsTerminal() async throws {
         final class Target: NSObject {

@@ -81,6 +81,11 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         state.closePane(state.focusedPaneId)
     }
     @objc private func toggleZoom(_ sender: Any?) { activeSplitState?.toggleZoomFocusedPane() }
+    @objc private func focusLeft(_ sender: Any?) { activeSplitState?.focusPane(.left) }
+    @objc private func focusRight(_ sender: Any?) { activeSplitState?.focusPane(.right) }
+    @objc private func focusUp(_ sender: Any?) { activeSplitState?.focusPane(.up) }
+    @objc private func focusDown(_ sender: Any?) { activeSplitState?.focusPane(.down) }
+    @objc private func focusNextPane(_ sender: Any?) { activeSplitState?.focusNextPane() }
     @objc private func toggleShell(_ sender: Any?) { activeSplitState?.toggleShell() }
     @objc private func toggleResume(_ sender: Any?) { activeSplitState?.toggleResume() }
     @objc private func toggleDiff(_ sender: Any?) { activeSplitState?.toggleDiff() }
@@ -100,9 +105,7 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     private func resolveFirstApproval(allow: Bool) {
         // Holding the keys must not answer requests that were never on screen.
         if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
-        guard let sessionId = activeSplitState?.selectedSessionId,
-              let approval = workspaceStore.snapshot.pendingApprovalsBySessionId[sessionId]?.first
-        else { return NSSound.beep() }
+        guard let approval = activeSplitState?.visibleApproval else { return NSSound.beep() }
         workspaceStore.resolveApproval(approval, allow: allow)
     }
 
@@ -150,6 +153,18 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         panesMenu.addItem(item("Split Right", #selector(splitRight(_:)), "d"))
         panesMenu.addItem(item("Split Down", #selector(splitDown(_:)), "d", shift: true))
         panesMenu.addItem(item("Zoom Pane", #selector(toggleZoom(_:)), "\r", shift: true))
+        panesMenu.addItem(.separator())
+        for (title, action, key, modifiers) in [
+            ("Focus Left", #selector(focusLeft(_:)), NSEvent.SpecialKey.leftArrow, [.command, .option]),
+            ("Focus Right", #selector(focusRight(_:)), .rightArrow, [.command, .option]),
+            ("Focus Up", #selector(focusUp(_:)), .upArrow, [.command, .option]),
+            ("Focus Down", #selector(focusDown(_:)), .downArrow, [.command, .option]),
+            ("Focus Next Pane", #selector(focusNextPane(_:)), .tab, [.option])
+        ] as [(String, Selector, NSEvent.SpecialKey, NSEvent.ModifierFlags)] {
+            let focusItem = item(title, action, String(key.unicodeScalar))
+            focusItem.keyEquivalentModifierMask = modifiers
+            panesMenu.addItem(focusItem)
+        }
         panesMenu.addItem(.separator())
         panesMenu.addItem(item("Worktree Shell", #selector(toggleShell(_:)), "t"))
         panesMenu.addItem(item("Continue in CLI", #selector(toggleResume(_:)), "t", shift: true))
