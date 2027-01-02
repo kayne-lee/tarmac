@@ -9,7 +9,8 @@ import Testing
 @Suite("Windows", .serialized)
 struct WindowTests {
     private func withStore(_ body: (TarmacWorkspaceStore, URL) async throws -> Void) async throws {
-        _ = NSApplication.shared
+        // Never takes the focus from whoever is working on this Mac.
+        NSApplication.shared.setActivationPolicy(.prohibited)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tarmac-app-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let database = try TarmacDatabase(path: dir.appendingPathComponent("t.sqlite").path)
@@ -22,7 +23,9 @@ struct WindowTests {
 
     private func open(_ store: TarmacWorkspaceStore, _ sessionId: String) -> TarmacWindowController {
         let controller = TarmacWindowController(store: store, initialSessionId: sessionId)
-        controller.window?.orderFrontRegardless()
+        controller.window?.alphaValue = 0
+        controller.window?.ignoresMouseEvents = true
+        controller.window?.orderBack(nil)
         return controller
     }
 
