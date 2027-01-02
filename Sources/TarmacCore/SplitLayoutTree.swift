@@ -59,6 +59,10 @@ public indirect enum SplitNode: Codable, Sendable, Equatable {
     }
 }
 
+public enum PaneDirection: Sendable {
+    case left, right, up, down
+}
+
 /// Geometry guardrails keeping rendered chat, Markdown tables, and diffs readable.
 public enum SplitLayoutGuardrails {
     public static let minimumPaneWidth: Double = 450.0
@@ -186,6 +190,37 @@ public enum SplitLayoutEngine {
         if !request.model.isEmpty { command += ["--model", request.model] }
         // Apps started from Finder have a bare PATH; the login shell knows where the CLIs are.
         return "\(shellQuoted(shell)) -lic \(shellQuoted("exec " + command.map(shellQuoted).joined(separator: " ")))"
+    }
+
+    /// The pane next to `paneId`, preferring the one that shares the longest edge with it.
+    // shortcut: uses the ratios the panes were split with, not dragged dividers. Store drags in the tree if that picks wrong panes.
+    public static func neighbor(of paneId: UUID, towards direction: PaneDirection, in root: SplitNode) -> UUID? {
+        var frames: [(id: UUID, frame: CGRect)] = []
+        func collect(_ node: SplitNode, _ rect: CGRect) {
+            switch node {
+            case let .leaf(pane):
+                frames.append((pane.id, rect))
+            case let .split(_, axis, ratio, first, second):
+                let parts = axis == .horizontal
+                    ? rect.divided(atDistance: rect.width * ratio, from: .minXEdge)
+                    : rect.divided(atDistance: rect.height * ratio, from: .minYEdge)
+                collect(first, parts.slice)
+                collect(second, parts.remainder)
+            }
+        }
+        collect(root, CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard let from = frames.first(where: { $0.id == paneId })?.frame else { return nil }
+        func sharedEdge(_ to: CGRect) -> Double {
+            let (gap, overlap) = switch direction {
+            case .left: (from.minX - to.maxX, min(from.maxY, to.maxY) - max(from.minY, to.minY))
+            case .right: (to.minX - from.maxX, min(from.maxY, to.maxY) - max(from.minY, to.minY))
+            case .up: (from.minY - to.maxY, min(from.maxX, to.maxX) - max(from.minX, to.minX))
+            case .down: (to.minY - from.maxY, min(from.maxX, to.maxX) - max(from.minX, to.minX))
+            }
+            return abs(gap) < 1e-6 ? overlap : 0
+        }
+        let best = frames.max { sharedEdge($0.frame) < sharedEdge($1.frame) }
+        return best.flatMap { sharedEdge($0.frame) > 1e-6 ? $0.id : nil }
     }
 
     private static func inserting(

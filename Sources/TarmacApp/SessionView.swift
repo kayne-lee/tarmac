@@ -5,10 +5,14 @@ import TarmacCore
 struct SessionView: View {
     let store: TarmacWorkspaceStore
     let session: SessionRecord
-    /// True in the focused pane, unless a terminal or the changes cover the chat.
-    let hasFocus: Bool
+    /// Changes whenever the prompt field should have the keyboard. Nil while another pane has the focus or something covers the chat.
+    let focusRequest: Int?
+    /// False by the time something else in the pane, such as selected transcript text, has the keyboard.
+    let needsKeyboard: () -> Bool
 
     @State private var messages: [MessageRecord] = []
+    /// Kept here, as `approvals` may show the cards in another container once one is open.
+    @State private var openApprovalId: String?
     @FocusState private var isComposerFocused: Bool
 
     private var isWorking: Bool {
@@ -29,7 +33,7 @@ struct SessionView: View {
             }
         }
         .task(id: session.id) {
-            isComposerFocused = hasFocus
+            if focusRequest != nil { isComposerFocused = true }
             guard let updates = store.database?.messageUpdates(sessionId: session.id) else { return }
             do {
                 for try await latest in updates { messages = latest }
@@ -38,7 +42,15 @@ struct SessionView: View {
             }
         }
         .onChange(of: session.id) { messages = [] }
-        .onChange(of: hasFocus) { isComposerFocused = hasFocus }
+        .onChange(of: focusRequest) { if focusRequest != nil { takeKeyboard() } }
+    }
+
+    /// Never sets `isComposerFocused` to false: SwiftUI then takes the keyboard from whichever pane just got it.
+    private func takeKeyboard() {
+        guard needsKeyboard() else { return }
+        isComposerFocused = true
+        // The same update may still move this pane into the window, or end the focus of another one.
+        Task { if needsKeyboard() { isComposerFocused = true } }
     }
 
     private var draft: String {
@@ -66,14 +78,25 @@ struct SessionView: View {
     private var approvals: some View {
         let pending = store.snapshot.pendingApprovalsBySessionId[session.id] ?? []
         if !pending.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+            let cards = VStack(alignment: .leading, spacing: 8) {
                 ForEach(pending, id: \.id) { approval in
-                    InlineApprovalCard(approval: approval, showsShortcuts: approval.id == pending.first?.id) { allow in
-                        store.resolveApproval(approval, allow: allow)
-                    }
+                    InlineApprovalCard(
+                        approval: approval,
+                        showsShortcuts: approval.id == pending.first?.id,
+                        isOpen: Binding(
+                            get: { openApprovalId == approval.id },
+                            set: { openApprovalId = $0 ? approval.id : nil }
+                        )
+                    ) { allow in store.resolveApproval(approval, allow: allow) }
                 }
             }
             .padding([.horizontal, .top], 12)
+            // The first card, the one the shortcuts answer, stays at the top when there is no room for all.
+            ViewThatFits(in: .vertical) {
+                cards
+                ScrollView { cards }
+            }
+            .layoutPriority(1) // What the shortcuts allow must be readable, so the transcript gives way.
         }
     }
 

@@ -21,6 +21,17 @@ final class PaneViewControllerRegistry {
         controllers.first { view.isDescendant(of: $0.value.view) }?.key
     }
 
+    /// True while something in the pane, such as selected transcript text, has the keyboard.
+    func hasKeyboard(_ paneId: UUID) -> Bool {
+        guard let view = controllers[paneId]?.view, let responder = view.window?.firstResponder as? NSView else { return false }
+        return responder.isDescendant(of: view)
+    }
+
+    /// Takes the keyboard away from a pane, so keys never reach something hidden or not focused.
+    func releaseKeyboard(_ paneId: UUID) {
+        if hasKeyboard(paneId) { controllers[paneId]?.view.window?.makeFirstResponder(nil) }
+    }
+
     func prune(keeping activeIds: Set<UUID>) {
         for (id, controller) in controllers where !activeIds.contains(id) {
             controller.view.removeFromSuperview()
@@ -37,17 +48,28 @@ struct PaneTerminal: Identifiable {
     let mode: PaneDisplayMode
     let state: TerminalViewState
 
-    init(sessionId: String?, mode: PaneDisplayMode, options: TerminalSurfaceOptions) {
+    init(sessionId: String?, mode: PaneDisplayMode, options: TerminalSurfaceOptions, mayTakeKeyboard: @escaping () -> Bool) {
         self.sessionId = sessionId
         self.mode = mode
         state = TerminalViewState()
         state.configuration = options
-        state.makePlatformView = { MenuFirstTerminalView(frame: .zero) }
+        state.makePlatformView = {
+            let view = MenuFirstTerminalView(frame: .zero)
+            view.mayTakeKeyboard = mayTakeKeyboard
+            return view
+        }
     }
 }
 
 /// Ghostty binds ⌘N, ⌘T, ⌘D and more itself, and views see keys before the menu does.
 private final class MenuFirstTerminalView: TerminalView {
+    var mayTakeKeyboard: () -> Bool = { true }
+
+    /// Ghostty answers a focus request late, when the pane may show something else already.
+    override func becomeFirstResponder() -> Bool {
+        mayTakeKeyboard() && super.becomeFirstResponder()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if window?.firstResponder === self, NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return true }
         return super.performKeyEquivalent(with: event)
@@ -86,10 +108,19 @@ struct PaneView: View {
     }
 
     private func content(_ pane: PaneLeaf, _ session: SessionRecord?) -> some View {
-        ZStack {
+        let focusRequest = splitState.focusedPaneId == paneId ? splitState.focusRequest : nil
+        return ZStack {
             Group {
                 if let session {
-                    SessionView(store: store, session: session, hasFocus: pane.mode == .chat && splitState.focusedPaneId == paneId)
+                    SessionView(
+                        store: store,
+                        session: session,
+                        focusRequest: pane.mode == .chat ? focusRequest : nil,
+                        needsKeyboard: {
+                            splitState.focusedPaneId == paneId && splitState.rootNode.leaf(withId: paneId)?.mode == .chat
+                                && !splitState.registry.hasKeyboard(paneId)
+                        }
+                    )
                 } else {
                     placeholder
                 }
@@ -110,8 +141,13 @@ struct PaneView: View {
                     .accessibilityHidden(!isShown)
                     .onChange(of: isShown, initial: true) { terminal.state.isSurfaceVisible = isShown }
                     // Also runs when a split puts the pane back into the window.
-                    .onChange(of: isShown && splitState.focusedPaneId == paneId, initial: true) { _, hasFocus in
-                        if hasFocus { terminal.state.requestFocus() }
+                    .onChange(of: isShown ? focusRequest : nil, initial: true) { _, request in
+                        guard request != nil else { return }
+                        // Ghostty's own request may come so late that it pulls the focus back from the next pane.
+                        Task {
+                            guard splitState.focusedPaneId == paneId else { return }
+                            if terminal.state.attachedPlatformView?.acquireProgrammaticFocus() != true { terminal.state.requestFocus() }
+                        }
                     }
             }
         }
@@ -139,7 +175,7 @@ struct PaneView: View {
                         "effort: \(session.effortLevel)",
                         session.isReadOnly ? "read-only" : nil,
                         session.usesApiCreditOverflow ? "Console credits" : nil
-                    ] as [String?]).compactMap(\.self).joined(separator: " • ")) { splitState.switchingSessionId = session.id }
+                    ] as [String?]).compactMap(\.self).joined(separator: " • ")) { focused { splitState.switchingSessionId = session.id } }
                     .buttonStyle(.plain)
                     .disabled(session.status == .settled)
                     .help("Switch model or effort")
@@ -151,7 +187,7 @@ struct PaneView: View {
             Spacer(minLength: 4)
 
             if let session, session.status != .settled, !session.isReadOnly {
-                Button(store.pendingExecutions[session.id] == nil ? "Execute" : "Handing Off…") { store.execute(session.id) }
+                Button(store.pendingExecutions[session.id] == nil ? "Execute" : "Handing Off…") { focused { store.execute(session.id) } }
                     .disabled(store.pendingExecutions[session.id] != nil)
                     .help("Write a short handoff of this plan and carry it out in a fresh Claude Sonnet session")
             }
@@ -164,7 +200,7 @@ struct PaneView: View {
                     splitState.toggleResume(paneId)
                 }
                 if session.status != .settled {
-                    Button(store.settlingSessionIds.contains(session.id) ? "Settling…" : "Settle") { store.settle(session) }
+                    Button(store.settlingSessionIds.contains(session.id) ? "Settling…" : "Settle") { focused { store.settle(session) } }
                         .disabled(store.settlingSessionIds.contains(session.id))
                         .help("End the agent, remove its worktree and move the session to Done. The branch is kept.")
                 }
@@ -182,8 +218,14 @@ struct PaneView: View {
         .background(.bar)
     }
 
+    /// Buttons take the click themselves, so the pane would not notice it.
+    private func focused(_ action: () -> Void) {
+        splitState.focusedPaneId = paneId
+        action()
+    }
+
     private func modeButton(_ title: String, _ shortcut: String, isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
+        Button(title) { focused(action) }
             .help("\(title) \(shortcut)")
             .tint(isOn ? .accentColor : nil)
             .buttonStyle(.bordered)
