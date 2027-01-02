@@ -253,6 +253,24 @@ struct WindowTests {
                 try await expectPrompt(paneId, "end of zoom")
                 atOnce { state.focusNextPane() }
             }
+            // Another pane changing what it shows leaves the keyboard alone.
+            try await expectPrompt(second, "next pane")
+            let transcript = NSTextView()
+            window.contentView?.addSubview(transcript)
+            window.makeFirstResponder(transcript)
+            atOnce { state.toggleDiff(first) }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(window.firstResponder === transcript)
+            transcript.removeFromSuperview()
+            atOnce { state.toggleDiff(first); state.focusPane(.left); state.focusPane(.right) }
+            // A shell that gets ready late does not pull the focus back.
+            atOnce { state.toggleShell() }
+            atOnce { state.focusPane(.left) }
+            try await expectPrompt(first, "left the new shell")
+            atOnce { state.focusPane(.right) }
+            await waitUntil { window.firstResponder is TerminalView }
+            atOnce { state.toggleShell() }
+            state.closeTerminals(paneId: second, sessionId: "a")
             // The shell asks for the keyboard when it is ready, which is after it was hidden again.
             for delay in [0, 1, 5, 20] {
                 atOnce { state.toggleShell() }

@@ -126,6 +126,7 @@ struct AttentionInboxView: View {
 struct InlineApprovalCard: View {
     let approval: PendingApprovalRecord
     var showsShortcuts = false
+    var isOpen = Binding.constant(false)
     let onResolve: (Bool) -> Void
 
     var body: some View {
@@ -137,7 +138,7 @@ struct InlineApprovalCard: View {
                 .help(approval.summary)
 
             if showsShortcuts {
-                DisclosureGroup("Full request") {
+                DisclosureGroup("Full request", isExpanded: isOpen) {
                     ScrollView {
                         Text(approval.rawPayloadJson)
                             .font(.caption.monospaced())

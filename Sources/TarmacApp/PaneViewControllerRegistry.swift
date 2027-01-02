@@ -142,7 +142,12 @@ struct PaneView: View {
                     .onChange(of: isShown, initial: true) { terminal.state.isSurfaceVisible = isShown }
                     // Also runs when a split puts the pane back into the window.
                     .onChange(of: isShown ? focusRequest : nil, initial: true) { _, request in
-                        if request != nil { terminal.state.requestFocus() }
+                        guard request != nil else { return }
+                        // Ghostty's own request may come so late that it pulls the focus back from the next pane.
+                        Task {
+                            guard splitState.focusedPaneId == paneId else { return }
+                            if terminal.state.attachedPlatformView?.acquireProgrammaticFocus() != true { terminal.state.requestFocus() }
+                        }
                     }
             }
         }

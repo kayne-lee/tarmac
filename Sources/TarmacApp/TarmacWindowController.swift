@@ -236,7 +236,7 @@ final class WindowSplitState {
         }
         if rootNode.leaf(withId: paneId)?.mode != oldMode {
             registry.releaseKeyboard(paneId)
-            focusRequest += 1
+            if paneId == focusedPaneId { focusRequest += 1 }
         }
     }
 }

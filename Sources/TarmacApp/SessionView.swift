@@ -11,6 +11,8 @@ struct SessionView: View {
     let needsKeyboard: () -> Bool
 
     @State private var messages: [MessageRecord] = []
+    /// Kept here, as `approvals` may show the cards in another container once one is open.
+    @State private var openApprovalId: String?
     @FocusState private var isComposerFocused: Bool
 
     private var isWorking: Bool {
@@ -78,9 +80,14 @@ struct SessionView: View {
         if !pending.isEmpty {
             let cards = VStack(alignment: .leading, spacing: 8) {
                 ForEach(pending, id: \.id) { approval in
-                    InlineApprovalCard(approval: approval, showsShortcuts: approval.id == pending.first?.id) { allow in
-                        store.resolveApproval(approval, allow: allow)
-                    }
+                    InlineApprovalCard(
+                        approval: approval,
+                        showsShortcuts: approval.id == pending.first?.id,
+                        isOpen: Binding(
+                            get: { openApprovalId == approval.id },
+                            set: { openApprovalId = $0 ? approval.id : nil }
+                        )
+                    ) { allow in store.resolveApproval(approval, allow: allow) }
                 }
             }
             .padding([.horizontal, .top], 12)
@@ -89,6 +96,7 @@ struct SessionView: View {
                 cards
                 ScrollView { cards }
             }
+            .layoutPriority(1) // What the shortcuts allow must be readable, so the transcript gives way.
         }
     }
 
