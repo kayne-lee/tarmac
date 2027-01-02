@@ -55,7 +55,8 @@ extension SessionWorkflow {
 
     /// Prepares a fresh session in the same worktree that carries out the handoff the agent just wrote.
     public func prepareExecution(
-        of sessionId: String, provider: AgentProvider, model: String, effortLevel: String, usesConsoleCredits: Bool
+        of sessionId: String, provider: AgentProvider, model: String, effortLevel: String, permissionMode: PermissionMode? = nil,
+        usesConsoleCredits: Bool
     ) async throws -> PreparedSession {
         let (source, request) = try idleSource(sessionId)
         guard let reply = try database.fetchMessages(sessionId: sessionId).last, reply.role == "assistant",
@@ -73,14 +74,15 @@ extension SessionWorkflow {
             SessionRecord(
                 projectId: source.projectId, worktreeId: source.worktreeId, title: "Execute: \(source.title)",
                 provider: provider, model: model, effortLevel: effortLevel,
-                usesApiCreditOverflow: usesConsoleCredits && provider == .claude
+                usesApiCreditOverflow: usesConsoleCredits && provider == .claude,
+                permissionMode: permissionMode ?? source.permissionMode
             ),
             prompt: "Read \(HandoffDocument.relativePath) and carry it out, starting with its Next section. Run its Check before you finish."
         )
     }
 
     /// Prepares a reviewer from the other provider. It can read the worktree but not change it.
-    public func prepareReview(of sessionId: String) async throws -> PreparedSession {
+    public func prepareReview(of sessionId: String, model: String = "") async throws -> PreparedSession {
         let (source, request) = try idleSource(sessionId)
         let root = try database.fetchProjects().first { $0.id == source.projectId }?.rootPath ?? request.workingDirectory
         let diff = try await Self.runBlocking {
@@ -92,7 +94,7 @@ extension SessionWorkflow {
         return try insert(
             SessionRecord(
                 projectId: source.projectId, worktreeId: source.worktreeId, title: "Review: \(source.title)",
-                provider: source.provider.opposite, model: "", effortLevel: "high", isReadOnly: true
+                provider: source.provider.opposite, model: model, effortLevel: "high", isReadOnly: true
             ),
             prompt: """
                 Review the changes below, made by another agent for the task "\(source.title)". You are read-only: read any \
@@ -105,15 +107,19 @@ extension SessionWorkflow {
         )
     }
 
-    /// Changes model or effort for the next prompt. The caller has shown `QuotaPolicyEngine.switchWarning`.
-    public func switchModel(of sessionId: String, model: String, effortLevel: String) async throws {
+    /// Changes model, effort or permissions for the next prompt. The caller has shown `QuotaPolicyEngine.switchWarning`.
+    public func switchModel(
+        of sessionId: String, model: String, effortLevel: String, permissionMode: PermissionMode
+    ) async throws {
         let (source, _) = try idleSource(sessionId)
-        guard source.model != model || source.effortLevel != effortLevel else { return }
-        let isWarm = Date().timeIntervalSince(source.updatedAt) < QuotaPolicyEngine.promptCacheLifetime
+        let changesModel = source.model != model || source.effortLevel != effortLevel
+        guard changesModel || source.permissionMode != permissionMode else { return }
+        let isWarm = changesModel && Date().timeIntervalSince(source.updatedAt) < QuotaPolicyEngine.promptCacheLifetime
         await supervisor.terminate(sessionId: sessionId)
         try database.updateSession(id: sessionId) {
             $0.model = model
             $0.effortLevel = effortLevel
+            $0.permissionMode = permissionMode
             // The next turn's receipt charges the switch for this.
             if isWarm { $0.coldTokens = $0.contextTokens }
         }
