@@ -133,6 +133,7 @@ struct InlineApprovalCard: View {
             Text(approval.summary)
                 .font(.caption.monospaced())
                 .lineLimit(showsShortcuts ? 12 : 2)
+                .fixedSize(horizontal: false, vertical: true)
                 .help(approval.summary)
 
             if showsShortcuts {
