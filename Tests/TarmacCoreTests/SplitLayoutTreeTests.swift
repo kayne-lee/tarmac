@@ -107,4 +107,24 @@ struct SplitLayoutTreeTests {
         request.model = ""
         #expect(try output(request).contains("codex resume sess'; echo x -c model_reasoning_effort=high"))
     }
+
+    @Test("Finds the neighbouring pane in every direction")
+    func findsNeighbors() {
+        // A tall pane on the left; on the right a short pane above a tall one.
+        let left = PaneLeaf(), top = PaneLeaf(), bottom = PaneLeaf()
+        let root = SplitNode.split(
+            id: UUID(), axis: .horizontal, ratio: 0.5, first: .leaf(left),
+            second: .split(id: UUID(), axis: .vertical, ratio: 0.3, first: .leaf(top), second: .leaf(bottom))
+        )
+        func neighbor(_ pane: PaneLeaf, _ direction: PaneDirection) -> UUID? {
+            SplitLayoutEngine.neighbor(of: pane.id, towards: direction, in: root)
+        }
+        #expect(neighbor(left, .right) == bottom.id)
+        #expect(neighbor(top, .left) == left.id)
+        #expect(neighbor(top, .down) == bottom.id)
+        #expect(neighbor(bottom, .up) == top.id)
+        #expect(neighbor(left, .left) == nil)
+        #expect(neighbor(left, .down) == nil)
+        #expect(neighbor(bottom, .right) == nil)
+    }
 }
