@@ -217,6 +217,89 @@ struct WindowTests {
         }
     }
 
+    /// Updates the views before it returns, as the event loop does for a real key press.
+    private func atOnce(_ change: () -> Void) {
+        CATransaction.begin()
+        change()
+        CATransaction.commit()
+    }
+
+    @Test("The prompt field gets the keyboard however fast panes and modes change", .timeLimit(.minutes(1)))
+    func keepsKeyboard() async throws {
+        try await withStore { store, _ in
+            let controller = open(store, "a")
+            let window = try #require(controller.window), state = controller.splitState
+            @MainActor func expectPrompt(_ paneId: UUID, _ comment: Comment) async throws {
+                try await Task.sleep(for: .milliseconds(200))
+                let focused = state.focusedPaneId, isTyping = window.firstResponder is NSTextView && state.registry.hasKeyboard(paneId)
+                #expect(focused == paneId && isTyping, comment)
+            }
+            let first = state.focusedPaneId
+            state.splitFocused(axis: .horizontal)
+            let second = state.focusedPaneId
+            try await expectPrompt(second, "split")
+            atOnce { state.focusPane(.left) }
+            try await expectPrompt(first, "left")
+            atOnce { state.focusPane(.right) }
+            try await expectPrompt(second, "right")
+            atOnce { state.focusPane(.left); state.focusPane(.right) }
+            try await expectPrompt(second, "there and back")
+            atOnce { state.toggleDiff(); state.toggleDiff() }
+            try await expectPrompt(second, "changes on and off")
+            for paneId in [second, first] {
+                atOnce { state.toggleZoomFocusedPane() }
+                try await expectPrompt(paneId, "zoom")
+                atOnce { state.toggleZoomFocusedPane() }
+                try await expectPrompt(paneId, "end of zoom")
+                atOnce { state.focusNextPane() }
+            }
+            // The shell asks for the keyboard when it is ready, which is after it was hidden again.
+            for delay in [0, 1, 5, 20] {
+                atOnce { state.toggleShell() }
+                try await Task.sleep(for: .milliseconds(delay))
+                atOnce { state.toggleShell() }
+                try await expectPrompt(second, "shell hidden after \(delay) ms")
+                state.closeTerminals(paneId: second, sessionId: "a")
+            }
+            controller.close()
+        }
+    }
+
+    @Test("Option+Tab reaches the menu while typing", .timeLimit(.minutes(1)))
+    func optionTab() async throws {
+        final class Target: NSObject {
+            var count = 0
+            @objc func hit() { count += 1 }
+        }
+        try await withStore { store, _ in
+            let target = Target()
+            let menu = NSMenu(), item = NSMenuItem(), submenu = NSMenu()
+            submenu.autoenablesItems = false
+            let next = submenu.addItem(withTitle: "Next", action: #selector(Target.hit), keyEquivalent: "\t")
+            next.keyEquivalentModifierMask = .option
+            next.target = target
+            item.submenu = submenu
+            menu.addItem(item)
+            NSApp.mainMenu = menu
+            defer { NSApp.mainMenu = nil }
+
+            let controller = open(store, "a")
+            let window = try #require(controller.window)
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 1, windowNumber: window.windowNumber,
+                context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48
+            ))
+            await waitUntil { window.firstResponder is NSTextView }
+            window.sendEvent(event)
+            #expect(target.count == 1 && (store.drafts["a"] ?? "").isEmpty)
+            controller.splitState.toggleShell()
+            await waitUntil { window.firstResponder is TerminalView }
+            window.sendEvent(event)
+            #expect(target.count == 2)
+            controller.close()
+        }
+    }
+
     @Test("Shortcuts only answer a request whose card is on screen", .timeLimit(.minutes(1)))
     func gatesApprovals() async throws {
         try await withStore { store, _ in

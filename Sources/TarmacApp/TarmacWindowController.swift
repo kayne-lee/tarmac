@@ -12,11 +12,19 @@ final class WindowSplitState {
     let store: TarmacWorkspaceStore
     let registry = PaneViewControllerRegistry()
     private(set) var rootNode: SplitNode
-    private(set) var zoomedPaneId: UUID?
+    private(set) var zoomedPaneId: UUID? {
+        didSet { if zoomedPaneId != oldValue { focusRequest += 1 } }
+    }
     private(set) var terminals: [UUID: [PaneTerminal]] = [:]
     var focusedPaneId: UUID {
-        didSet { if focusedPaneId != oldValue { registry.releaseKeyboard(oldValue) } }
+        didSet {
+            guard focusedPaneId != oldValue else { return }
+            registry.releaseKeyboard(oldValue)
+            focusRequest += 1
+        }
     }
+    /// Counts up to give the keyboard to what the focused pane shows, also when the focus went away and came right back.
+    private(set) var focusRequest = 0
     var isCreatingSession = false
     var isEditingConsoleCredits = false
     /// The session whose model sheet is open.
@@ -190,7 +198,12 @@ final class WindowSplitState {
             envVars: environment,
             command: command,
             waitAfterCommand: command != nil // Keeps a failing CLI's message on screen.
-        ))
+        )) { [weak self] in
+            guard let self, let current = rootNode.leaf(withId: pane.id) else { return false }
+            if current.mode == mode, current.sessionId == pane.sessionId { return true }
+            focusRequest += 1 // What had the keyboard gave it up for this terminal.
+            return false
+        }
         terminal.state.onClose = { [weak self, id = terminal.id] _ in
             self?.removeTerminals(pane.id, hasExited: true) { $0.id == id }
         }
@@ -221,7 +234,20 @@ final class WindowSplitState {
             change(&copy)
             return copy
         }
-        if rootNode.leaf(withId: paneId)?.mode != oldMode { registry.releaseKeyboard(paneId) }
+        if rootNode.leaf(withId: paneId)?.mode != oldMode {
+            registry.releaseKeyboard(paneId)
+            focusRequest += 1
+        }
+    }
+}
+
+/// The menu sees ⌥Tab only after a text field or terminal has used it, unlike keys with ⌘.
+private final class TabFirstWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.specialKey == .tab,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == .option,
+           NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
+        super.sendEvent(event)
     }
 }
 
@@ -234,7 +260,7 @@ final class TarmacWindowController: NSWindowController, NSWindowDelegate {
     init(store: TarmacWorkspaceStore, initialSessionId: String? = nil) {
         splitState = WindowSplitState(store: store, initialSessionId: initialSessionId)
 
-        let window = NSWindow(
+        let window = TabFirstWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1320, height: 840),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,

@@ -48,17 +48,28 @@ struct PaneTerminal: Identifiable {
     let mode: PaneDisplayMode
     let state: TerminalViewState
 
-    init(sessionId: String?, mode: PaneDisplayMode, options: TerminalSurfaceOptions) {
+    init(sessionId: String?, mode: PaneDisplayMode, options: TerminalSurfaceOptions, mayTakeKeyboard: @escaping () -> Bool) {
         self.sessionId = sessionId
         self.mode = mode
         state = TerminalViewState()
         state.configuration = options
-        state.makePlatformView = { MenuFirstTerminalView(frame: .zero) }
+        state.makePlatformView = {
+            let view = MenuFirstTerminalView(frame: .zero)
+            view.mayTakeKeyboard = mayTakeKeyboard
+            return view
+        }
     }
 }
 
 /// Ghostty binds ⌘N, ⌘T, ⌘D and more itself, and views see keys before the menu does.
 private final class MenuFirstTerminalView: TerminalView {
+    var mayTakeKeyboard: () -> Bool = { true }
+
+    /// Ghostty answers a focus request late, when the pane may show something else already.
+    override func becomeFirstResponder() -> Bool {
+        mayTakeKeyboard() && super.becomeFirstResponder()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if window?.firstResponder === self, NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return true }
         return super.performKeyEquivalent(with: event)
@@ -97,14 +108,18 @@ struct PaneView: View {
     }
 
     private func content(_ pane: PaneLeaf, _ session: SessionRecord?) -> some View {
-        ZStack {
+        let focusRequest = splitState.focusedPaneId == paneId ? splitState.focusRequest : nil
+        return ZStack {
             Group {
                 if let session {
                     SessionView(
                         store: store,
                         session: session,
-                        hasFocus: pane.mode == .chat && splitState.focusedPaneId == paneId,
-                        hasKeyboard: { splitState.registry.hasKeyboard(paneId) }
+                        focusRequest: pane.mode == .chat ? focusRequest : nil,
+                        needsKeyboard: {
+                            splitState.focusedPaneId == paneId && splitState.rootNode.leaf(withId: paneId)?.mode == .chat
+                                && !splitState.registry.hasKeyboard(paneId)
+                        }
                     )
                 } else {
                     placeholder
@@ -126,8 +141,8 @@ struct PaneView: View {
                     .accessibilityHidden(!isShown)
                     .onChange(of: isShown, initial: true) { terminal.state.isSurfaceVisible = isShown }
                     // Also runs when a split puts the pane back into the window.
-                    .onChange(of: isShown && splitState.focusedPaneId == paneId, initial: true) { _, hasFocus in
-                        if hasFocus { terminal.state.requestFocus() }
+                    .onChange(of: isShown ? focusRequest : nil, initial: true) { _, request in
+                        if request != nil { terminal.state.requestFocus() }
                     }
             }
         }
