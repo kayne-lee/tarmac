@@ -163,6 +163,12 @@ public final class TarmacDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v6_permission_mode") { db in
+            try db.alter(table: "sessions") { t in
+                t.add(column: "permissionMode", .text).notNull().defaults(to: PermissionMode.supervised.rawValue)
+            }
+        }
+
         return migrator
     }
 

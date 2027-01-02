@@ -134,6 +134,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
     public var nativeCostUsd: Double?
     /// The agent may read files but not change them.
     public var isReadOnly: Bool
+    public var permissionMode: PermissionMode
     /// Context that a model or effort switch made the next turn write to the cache again.
     public var coldTokens: Int
     public var createdAt: Date
@@ -154,6 +155,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         contextTokens: Int = 0,
         nativeCostUsd: Double? = nil,
         isReadOnly: Bool = false,
+        permissionMode: PermissionMode = .supervised,
         coldTokens: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -172,6 +174,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, FetchableRecord, Pers
         self.contextTokens = contextTokens
         self.nativeCostUsd = nativeCostUsd
         self.isReadOnly = isReadOnly
+        self.permissionMode = permissionMode
         self.coldTokens = coldTokens
         self.createdAt = createdAt
         self.updatedAt = updatedAt

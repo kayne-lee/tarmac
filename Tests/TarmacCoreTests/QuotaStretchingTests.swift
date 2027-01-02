@@ -185,9 +185,10 @@ struct QuotaStretchingTests {
     func switchesModel() async throws {
         try await withProject { db, workflow, supervisor, _ in
             try db.updateSession(id: "s") { $0.contextTokens = 50_000 }
-            try await workflow.switchModel(of: "s", model: "claude-sonnet-5-5", effortLevel: "low")
+            try await workflow.switchModel(of: "s", model: "claude-sonnet-5-5", effortLevel: "low", permissionMode: .autoAcceptEdits)
             let session = try #require(try db.fetchSession(id: "s"))
             #expect(session.model == "claude-sonnet-5-5" && session.effortLevel == "low" && session.coldTokens == 50_000)
+            #expect(try db.launchRequest(sessionId: "s").permissionMode == .autoAcceptEdits)
             #expect(await supervisor.terminated == ["s"])
         }
     }

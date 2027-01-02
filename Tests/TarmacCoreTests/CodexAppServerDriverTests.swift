@@ -61,6 +61,8 @@ final class MockCodexTransport: CodexTransport, @unchecked Sendable {
             emit(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thr-1","turnId":"old","tokenUsage":{"total":{"inputTokens":8000,"cachedInputTokens":0,"outputTokens":90},"last":{"inputTokens":8000,"outputTokens":90}}}}"#)
         case "thread/list":
             reply(#"{"data":[{"id":"codex-thr-1"},{"id":"codex-thr-2"}]}"#)
+        case "model/list":
+            reply(#"{"data":[{"id":"gpt-a","displayName":"GPT A","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"max"}]},{"id":"gpt-old","displayName":"Old","hidden":true}]}"#)
         case "turn/interrupt" where !hasStartedTurn:
             emit(#"{"id":"\#(id)","error":{"code":-32600,"message":"no active turn to interrupt"}}"#)
         case "turn/interrupt", "thread/unsubscribe":
@@ -102,6 +104,14 @@ struct CodexAppServerDriverTests {
         )
         try await body(driver, transport, db, request)
         await driver.shutdown()
+    }
+
+    @Test("Lists the models the account can use, without the hidden ones")
+    func listsModels() async throws {
+        try await withDriver { driver, _, _, _ in
+            let models = try await driver.listModels()
+            #expect(models == [AgentModel(id: "gpt-a", name: "GPT A", efforts: ["low", "max"])])
+        }
     }
 
     @Test("Drives a turn: approvals, streaming, usage, quota and interrupt", .timeLimit(.minutes(1)))

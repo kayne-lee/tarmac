@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-public enum SessionWorkflowError: Error, LocalizedError, Sendable {
+public enum SessionWorkflowError: Error, LocalizedError, Equatable, Sendable {
     case notFound
     case worktreeRemoved
     case settled
@@ -11,6 +11,7 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
     case nothingToReview
     case consoleCreditUsedUp
     case shuttingDown
+    case providerDisabled(AgentProvider)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,7 @@ public enum SessionWorkflowError: Error, LocalizedError, Sendable {
         case .noHandoff: return "The agent did not write a handoff. Answer it in the chat, then try again."
         case .nothingToReview: return "This session has no changes to review"
         case .consoleCreditUsedUp: return "This month's Console credit is used up. More prompts would cost real money."
+        case let .providerDisabled(provider): return "\(provider == .claude ? "Claude Code" : "Codex") is turned off in Settings"
         case .shuttingDown: return "Tarmac is quitting"
         case .settled: return "This session is settled. Start a new session to continue."
         }
@@ -88,6 +90,7 @@ public struct SessionWorkflow: Sendable {
         provider: AgentProvider,
         model: String,
         effortLevel: String,
+        permissionMode: PermissionMode = .supervised,
         usesWorktree: Bool,
         usesConsoleCredits: Bool = false
     ) async throws -> SessionRecord {
@@ -97,7 +100,8 @@ public struct SessionWorkflow: Sendable {
             provider: provider,
             model: model,
             effortLevel: effortLevel,
-            usesApiCreditOverflow: usesConsoleCredits && provider == .claude
+            usesApiCreditOverflow: usesConsoleCredits && provider == .claude,
+            permissionMode: permissionMode
         )
         if usesWorktree {
             // The suffix keeps a repeated title from continuing an old branch.
@@ -211,6 +215,7 @@ extension TarmacDatabase {
                 nativeSessionId: session.nativeSessionId,
                 usesApiCreditOverflow: session.usesApiCreditOverflow,
                 isReadOnly: session.isReadOnly,
+                permissionMode: session.permissionMode,
                 extraEnvironment: environment
             )
         }

@@ -102,10 +102,20 @@ struct SplitLayoutTreeTests {
             ).stdout
         }
         request.nativeSessionId = "sess'; echo x"
-        #expect(try output(request).contains("claude --resume sess'; echo x --effort high --model claude-opus-4-6 key=\n"))
+        #expect(try output(request).contains(
+            "claude --resume sess'; echo x --permission-mode default --effort high --model claude-opus-4-6 key=\n"
+        ))
         request.provider = .codex
         request.model = ""
-        #expect(try output(request).contains("codex resume sess'; echo x -c model_reasoning_effort=high"))
+        #expect(try output(request).contains(
+            "codex resume sess'; echo x -c sandbox_mode=read-only -c approval_policy=untrusted -c approvals_reviewer=user -c model_reasoning_effort=high"
+        ))
+
+        var settings = ProviderSettings()
+        settings.homePath = "/tmp/my home"
+        settings.launchArguments = "--flag 'two words'"
+        let custom = try #require(SplitLayoutEngine.resumeCommand(for: request, settings: settings, shell: "/bin/sh"))
+        #expect(custom.contains("CODEX_HOME=/tmp/my home") && custom.contains("two words"))
     }
 
     @Test("Finds the neighbouring pane in every direction")

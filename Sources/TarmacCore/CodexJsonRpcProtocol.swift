@@ -141,11 +141,12 @@ public enum CodexRpcCodec {
         cwd: String,
         model: String,
         isReadOnly: Bool = false,
+        permissionMode: PermissionMode = .supervised,
         environment: [String: String] = [:]
     ) throws -> Data {
         var params: [String: Any] = ["cwd": cwd, "config": shellConfig(environment)]
         if !model.isEmpty { params["model"] = model }
-        if isReadOnly { params.merge(readOnlyPolicy) { $1 } }
+        params.merge(policy(isReadOnly, permissionMode)) { $1 }
         return try encodeRequest(id: id, method: "thread/start", params: params)
     }
 
@@ -155,6 +156,7 @@ public enum CodexRpcCodec {
         cwd: String,
         model: String,
         isReadOnly: Bool = false,
+        permissionMode: PermissionMode = .supervised,
         environment: [String: String] = [:]
     ) throws -> Data {
         var params: [String: Any] = [
@@ -163,12 +165,16 @@ public enum CodexRpcCodec {
             "config": shellConfig(environment)
         ]
         if !model.isEmpty { params["model"] = model }
-        if isReadOnly { params.merge(readOnlyPolicy) { $1 } }
+        params.merge(policy(isReadOnly, permissionMode)) { $1 }
         return try encodeRequest(id: id, method: "thread/resume", params: params)
     }
 
     /// `never` also denies requests to leave the sandbox, so no approval can widen it.
-    private static let readOnlyPolicy = ["sandbox": "read-only", "approvalPolicy": "never"]
+    private static func policy(_ isReadOnly: Bool, _ mode: PermissionMode) -> [String: Any] {
+        if isReadOnly { return ["sandbox": "read-only", "approvalPolicy": "never"] }
+        let policy = mode.codexPolicy
+        return ["sandbox": policy.sandbox, "approvalPolicy": policy.approvals, "approvalsReviewer": policy.reviewer]
+    }
 
     /// All threads share one app-server process, so per-worktree variables such as PORT_BASE go
     /// through the thread's shell config instead of the process environment.
@@ -186,6 +192,10 @@ public enum CodexRpcCodec {
 
     public static func encodeThreadList(id: String) throws -> Data {
         try encodeRequest(id: id, method: "thread/list", params: [:])
+    }
+
+    public static func encodeModelList(id: String) throws -> Data {
+        try encodeRequest(id: id, method: "model/list", params: [:])
     }
 
     public static func encodeTurnStart(
@@ -417,10 +427,15 @@ public enum CodexRolloutParser {
         )
     }
 
+    public static func latestQuota(settings: ProviderSettings) -> QuotaSnapshotRecord? {
+        let home = settings.home.map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+        return latestQuota(sessionsDirectory: home.appendingPathComponent("sessions"))
+    }
+
     /// Quota from the most recent rollout file, so the HUD has data before the first Codex turn.
     public static func latestQuota(
-        sessionsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/sessions")
+        sessionsDirectory: URL
     ) -> QuotaSnapshotRecord? {
         // <year>/<month>/<day>/rollout-<timestamp>-<id>.jsonl, so the last name at each level is newest.
         var url = sessionsDirectory

@@ -6,6 +6,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
     private let claudeDriver: ClaudeStreamDriver
     private let codexDriver: CodexAppServerDriver
     private let database: TarmacDatabase?
+    private let settings: @Sendable () -> TarmacSettings
     private var providerBySessionId: [String: AgentProvider] = [:]
     private let continuation: AsyncStream<AgentSessionEvent>.Continuation
     private let mergedStream: AsyncStream<AgentSessionEvent>
@@ -14,12 +15,16 @@ public actor LocalSessionSupervisor: SessionSupervisor {
 
     public init(
         database: TarmacDatabase? = nil,
+        settings: @escaping @Sendable () -> TarmacSettings = { TarmacSettings() },
         claudeDriver: ClaudeStreamDriver? = nil,
         codexDriver: CodexAppServerDriver? = nil
     ) {
-        let claude = claudeDriver ?? ClaudeStreamDriver(database: database)
-        let codex = codexDriver ?? CodexAppServerDriver(transport: ProcessCodexTransport(), database: database)
+        let claude = claudeDriver ?? ClaudeStreamDriver(database: database, settings: { settings().claude })
+        let codex = codexDriver ?? CodexAppServerDriver(
+            transport: ProcessCodexTransport(settings: { settings().codex }), database: database
+        )
         self.database = database
+        self.settings = settings
         self.claudeDriver = claude
         self.codexDriver = codex
 
@@ -47,6 +52,7 @@ public actor LocalSessionSupervisor: SessionSupervisor {
 
     public func launch(_ request: LaunchSessionRequest) async throws {
         guard !isShuttingDown else { throw SessionWorkflowError.shuttingDown }
+        guard settings()[request.provider].isEnabled else { throw SessionWorkflowError.providerDisabled(request.provider) }
         switch request.provider {
         case .claude:
             try await claudeDriver.launch(request)
@@ -135,6 +141,17 @@ public actor LocalSessionSupervisor: SessionSupervisor {
         await claudeDriver.terminate(sessionId: sessionId)
         await codexDriver.terminate(sessionId: sessionId)
         providerBySessionId[sessionId] = nil
+    }
+
+    public func models(for provider: AgentProvider) async throws -> [AgentModel] {
+        guard provider == .codex else { return AgentModel.claude }
+        guard !isShuttingDown else { throw SessionWorkflowError.shuttingDown }
+        return try await codexDriver.listModels()
+    }
+
+    /// Claude sessions read their settings at every start; Codex sessions share one server.
+    public func applyCodexSettings() async {
+        await codexDriver.restartIfIdle()
     }
 
     public func isActive(sessionId: String) async -> Bool {

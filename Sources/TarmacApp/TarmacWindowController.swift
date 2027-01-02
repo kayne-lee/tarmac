@@ -168,7 +168,7 @@ final class WindowSplitState {
             guard let request = await store.beginHandoff(sessionId) else { return }
             // The window or pane may be gone, or show another session by now.
             guard !isClosed, let current = rootNode.leaf(withId: pane.id), current.sessionId == sessionId,
-                  let command = SplitLayoutEngine.resumeCommand(for: request)
+                  let command = SplitLayoutEngine.resumeCommand(for: request, settings: store.settings[request.provider])
             else { return store.endHandoff(sessionId) }
             addTerminal(to: current, mode: .terminalResume, request: request, command: command)
             updatePane(pane.id) { $0.mode = .terminalResume }

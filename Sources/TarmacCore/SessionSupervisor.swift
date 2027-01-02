@@ -22,6 +22,7 @@ public struct LaunchSessionRequest: Sendable {
     public var nativeSessionId: String?
     public var usesApiCreditOverflow: Bool
     public var isReadOnly: Bool
+    public var permissionMode: PermissionMode
     public var extraEnvironment: [String: String]
 
     public init(
@@ -34,6 +35,7 @@ public struct LaunchSessionRequest: Sendable {
         nativeSessionId: String? = nil,
         usesApiCreditOverflow: Bool = false,
         isReadOnly: Bool = false,
+        permissionMode: PermissionMode = .supervised,
         extraEnvironment: [String: String] = [:]
     ) {
         self.sessionId = sessionId
@@ -45,6 +47,7 @@ public struct LaunchSessionRequest: Sendable {
         self.nativeSessionId = nativeSessionId
         self.usesApiCreditOverflow = usesApiCreditOverflow
         self.isReadOnly = isReadOnly
+        self.permissionMode = permissionMode
         self.extraEnvironment = extraEnvironment
     }
 }

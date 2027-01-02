@@ -104,8 +104,12 @@ public enum ClaudeStreamEvent: Sendable, Equatable {
 
 /// Builds unmodified official Claude Code CLI arguments and isolated per-process environment.
 public enum ClaudeLaunchBuilder {
-    public static func arguments(for request: LaunchSessionRequest) -> [String] {
-        var args = [
+    public static func arguments(
+        for request: LaunchSessionRequest, settings: ProviderSettings = ProviderSettings()
+    ) -> [String] {
+        // The user's own arguments go first, so a repeated option cannot undo one Tarmac relies on.
+        // A reviewer gets none of them: some lift restrictions.
+        var args = (request.isReadOnly ? [] : settings.launchArgumentList) + [
             "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
@@ -119,6 +123,10 @@ public enum ClaudeLaunchBuilder {
         if request.isReadOnly {
             // Without Bash, edits or MCP servers there is nothing left that can write.
             args += ["--tools", "Read,Glob,Grep", "--strict-mcp-config"]
+        }
+        args += ["--permission-mode", (request.isReadOnly ? .supervised : request.permissionMode).claudeMode]
+        if let tokens = settings.validAutoCompactTokens {
+            args += ["--autocompact", String(tokens)]
         }
         if !request.model.isEmpty {
             args += ["--model", request.model]
@@ -137,6 +145,7 @@ public enum ClaudeLaunchBuilder {
     public static func environment(
         base: [String: String] = ProcessInfo.processInfo.environment,
         request: LaunchSessionRequest,
+        settings: ProviderSettings = ProviderSettings(),
         overflowApiKey: String? = nil,
         enableHaikuSubagents: Bool = true,
         currentContextTokens: Int = 0
@@ -145,6 +154,8 @@ public enum ClaudeLaunchBuilder {
         for (k, v) in request.extraEnvironment {
             env[k] = v
         }
+
+        if let home = settings.home { env["CLAUDE_CONFIG_DIR"] = home }
 
         // Without overflow, any inherited key must go so the CLI uses the Claude subscription.
         env["ANTHROPIC_API_KEY"] = request.usesApiCreditOverflow ? overflowApiKey : nil

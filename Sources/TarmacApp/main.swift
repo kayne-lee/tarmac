@@ -5,6 +5,7 @@ import TarmacCore
 @MainActor
 final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [TarmacWindowController] = []
+    private var settingsWindow: NSWindow?
     private lazy var workspaceStore = TarmacWorkspaceStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -98,6 +99,17 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         guard let state = activeSplitState, let sessionId = state.selectedSessionId else { return NSSound.beep() }
         state.switchingSessionId = sessionId
     }
+    @objc private func showSettings(_ sender: Any?) {
+        if settingsWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(store: workspaceStore)))
+            window.title = "Settings"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
     @objc private func editConsoleCredits(_ sender: Any?) { activeSplitState?.isEditingConsoleCredits = true }
     @objc private func allowApproval(_ sender: Any?) { resolveFirstApproval(allow: true) }
     @objc private func denyApproval(_ sender: Any?) { resolveFirstApproval(allow: false) }
@@ -117,6 +129,7 @@ final class TarmacAppDelegate: NSObject, NSApplicationDelegate {
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(item("Settings…", #selector(showSettings(_:)), ","))
         appMenu.addItem(item("Console Credits…", #selector(editConsoleCredits(_:)), ""))
         appMenu.addItem(.separator())
         appMenu.addItem(

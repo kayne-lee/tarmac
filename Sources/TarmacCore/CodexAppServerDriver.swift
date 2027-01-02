@@ -33,18 +33,25 @@ public protocol CodexTransport: Sendable {
 /// Real stdio transport driving unmodified `codex app-server --stdio`.
 public final class ProcessCodexTransport: CodexTransport {
     private let codexExecutable: String
+    private let settings: @Sendable () -> ProviderSettings
     private let process = OSAllocatedUnfairLock<StdioProcess?>(initialState: nil)
 
-    public init(codexExecutable: String = "codex") {
+    public init(
+        codexExecutable: String = "codex", settings: @escaping @Sendable () -> ProviderSettings = { ProviderSettings() }
+    ) {
         self.codexExecutable = codexExecutable
+        self.settings = settings
     }
 
     public func start() async throws -> AsyncStream<String> {
+        let settings = settings()
+        var environment = ProcessInfo.processInfo.environment
+        if let home = settings.home { environment["CODEX_HOME"] = home }
         let started = try StdioProcess(
-            tool: codexExecutable,
-            arguments: ["app-server", "--stdio"],
+            tool: settings.executable ?? codexExecutable,
+            arguments: ["app-server", "--stdio"] + settings.launchArgumentList,
             workingDirectory: NSHomeDirectory(),
-            environment: ProcessInfo.processInfo.environment
+            environment: environment
         )
         process.withLock { $0 = started }
         return started.lines
@@ -146,6 +153,7 @@ public actor CodexAppServerDriver {
                 cwd: request.workingDirectory,
                 model: request.model,
                 isReadOnly: request.isReadOnly,
+                permissionMode: request.permissionMode,
                 environment: request.extraEnvironment
             )
         } else {
@@ -154,6 +162,7 @@ public actor CodexAppServerDriver {
                 cwd: request.workingDirectory,
                 model: request.model,
                 isReadOnly: request.isReadOnly,
+                permissionMode: request.permissionMode,
                 environment: request.extraEnvironment
             )
         }
@@ -171,6 +180,29 @@ public actor CodexAppServerDriver {
 
     public func isActive(sessionId: String) -> Bool {
         threads[sessionId] != nil
+    }
+
+    /// The models this account may use.
+    public func listModels() async throws -> [AgentModel] {
+        try await connectAndInitialize()
+        let rpcId = allocateRpcId()
+        struct Effort: Decodable { let reasoningEffort: String }
+        struct Model: Decodable {
+            let id: String
+            let displayName: String
+            let hidden: Bool?
+            let supportedReasoningEfforts: [Effort]?
+        }
+        struct Page: Decodable { let data: [Model] }
+        let json = try await call(rpcId, CodexRpcCodec.encodeModelList(id: rpcId)) ?? "{}"
+        return try JSONDecoder().decode(Page.self, from: Data(json.utf8)).data
+            .filter { $0.hidden != true }
+            .map { AgentModel(id: $0.id, name: $0.displayName, efforts: $0.supportedReasoningEfforts?.map(\.reasoningEffort) ?? AgentModel.efforts) }
+    }
+
+    /// Ends an unused server, so the next session starts one with changed settings.
+    public func restartIfIdle() {
+        if threads.isEmpty { shutdown() }
     }
 
     public func listThreads() async throws -> [String] {

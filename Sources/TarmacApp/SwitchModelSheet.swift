@@ -10,6 +10,7 @@ struct SwitchModelSheet: View {
     @State private var provider: AgentProvider
     @State private var model: String
     @State private var effort: String
+    @State private var permissionMode: PermissionMode
     @State private var usesConsoleCredits = false
 
     init(store: TarmacWorkspaceStore, session: SessionRecord) {
@@ -18,6 +19,7 @@ struct SwitchModelSheet: View {
         _provider = State(initialValue: session.provider)
         _model = State(initialValue: session.model)
         _effort = State(initialValue: session.effortLevel)
+        _permissionMode = State(initialValue: session.permissionMode)
     }
 
     private var trimmedModel: String { model.trimmingCharacters(in: .whitespaces) }
@@ -30,14 +32,15 @@ struct SwitchModelSheet: View {
     var body: some View {
         Form {
             Picker("Agent", selection: $provider) {
-                Text("Claude Code").tag(AgentProvider.claude)
-                Text("Codex").tag(AgentProvider.codex)
+                ForEach(AgentProvider.allCases, id: \.self) { Text($0.title).tag($0) }
             }
-            .onChange(of: provider) { model = provider == session.provider ? session.model : "" }
-            TextField("Model", text: $model, prompt: Text("CLI default"))
-            Picker("Effort", selection: $effort) {
-                ForEach(["low", "medium", "high"], id: \.self) { Text($0.capitalized).tag($0) }
+            .onChange(of: provider) { model = provider == session.provider ? session.model : store.settings[provider].defaultModel }
+            ModelField(store: store, provider: provider, model: $model)
+            EffortPicker(store: store, provider: provider, model: model, effort: $effort)
+            if session.isReadOnly {
+                LabeledContent("Permissions", value: "Read-only here, as below in a fresh session")
             }
+            PermissionPicker(mode: $permissionMode)
             if provider == .claude, store.hasConsoleCredits {
                 Toggle("Bill the fresh session to Console credits", isOn: $usesConsoleCredits)
             }
@@ -60,15 +63,17 @@ struct SwitchModelSheet: View {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             ToolbarItem(placement: .automatic) {
                 Button(warning == nil ? "Switch Here" : "Switch Anyway") {
-                    store.switchModel(session.id, model: trimmedModel, effort: effort)
+                    store.switchModel(session.id, model: trimmedModel, effort: effort, permissionMode: permissionMode)
                     dismiss()
                 }
-                .disabled(provider != session.provider || (trimmedModel == session.model && effort == session.effortLevel))
+                .disabled(provider != session.provider || (trimmedModel == session.model && effort == session.effortLevel
+                    && permissionMode == session.permissionMode))
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Execute in Fresh Session") {
                     store.execute(session.id, with: ExecutionTarget(
-                        provider: provider, model: trimmedModel, effort: effort, usesConsoleCredits: usesConsoleCredits
+                        provider: provider, model: trimmedModel, effort: effort, permissionMode: permissionMode,
+                        usesConsoleCredits: usesConsoleCredits
                     ))
                     dismiss()
                 }

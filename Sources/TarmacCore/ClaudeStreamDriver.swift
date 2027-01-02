@@ -38,6 +38,7 @@ public actor ClaudeStreamDriver {
 
     private let database: TarmacDatabase?
     private let claudeExecutable: String
+    private let settings: @Sendable () -> ProviderSettings
     private let overflowApiKeyProvider: @Sendable () -> String?
     private var active: [String: ActiveProcess] = [:]
     private var interruptCount = 0
@@ -47,10 +48,12 @@ public actor ClaudeStreamDriver {
     public init(
         database: TarmacDatabase? = nil,
         claudeExecutable: String = "claude",
+        settings: @escaping @Sendable () -> ProviderSettings = { ProviderSettings() },
         overflowApiKeyProvider: @escaping @Sendable () -> String? = { ConsoleKeychain.apiKey() }
     ) {
         self.database = database
         self.claudeExecutable = claudeExecutable
+        self.settings = settings
         self.overflowApiKeyProvider = overflowApiKeyProvider
         (eventStream, eventContinuation) = AsyncStream.makeStream()
     }
@@ -70,14 +73,16 @@ public actor ClaudeStreamDriver {
         let isResuming = request.nativeSessionId?.isEmpty == false
         let isUnknownContext = isResuming && contextTokens == 0
 
+        let settings = settings()
         let process: StdioProcess
         do {
             process = try StdioProcess(
-                tool: claudeExecutable,
-                arguments: ClaudeLaunchBuilder.arguments(for: request),
+                tool: settings.executable ?? claudeExecutable,
+                arguments: ClaudeLaunchBuilder.arguments(for: request, settings: settings),
                 workingDirectory: request.workingDirectory,
                 environment: ClaudeLaunchBuilder.environment(
                     request: request,
+                    settings: settings,
                     overflowApiKey: overflowKey,
                     enableHaikuSubagents: !isUnknownContext,
                     currentContextTokens: contextTokens

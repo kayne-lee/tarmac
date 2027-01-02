@@ -174,6 +174,7 @@ public enum SplitLayoutEngine {
     /// bare `claude` would silently start a new session.
     public static func resumeCommand(
         for request: LaunchSessionRequest,
+        settings: ProviderSettings = ProviderSettings(),
         shell: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     ) -> String? {
         guard let nativeId = request.nativeSessionId, !nativeId.isEmpty else { return nil }
@@ -181,10 +182,17 @@ public enum SplitLayoutEngine {
         var command: [String]
         switch request.provider {
         case .claude:
-            command = ["env", "-u", "ANTHROPIC_API_KEY", "claude", "--resume", nativeId]
+            command = ["env", "-u", "ANTHROPIC_API_KEY"] + (settings.home.map { ["CLAUDE_CONFIG_DIR=\($0)"] } ?? [])
+            command += [settings.executable ?? "claude"] + settings.launchArgumentList
+            command += ["--resume", nativeId, "--permission-mode", request.permissionMode.claudeMode]
+            if let tokens = settings.validAutoCompactTokens { command += ["--autocompact", String(tokens)] }
             if !request.effortLevel.isEmpty { command += ["--effort", request.effortLevel] }
         case .codex:
-            command = ["codex", "resume", nativeId]
+            command = settings.home.map { ["env", "CODEX_HOME=\($0)"] } ?? []
+            command += [settings.executable ?? "codex"] + ["resume"] + settings.launchArgumentList + [nativeId]
+            let policy = request.permissionMode.codexPolicy
+            command += ["-c", "sandbox_mode=\(policy.sandbox)", "-c", "approval_policy=\(policy.approvals)"]
+            command += ["-c", "approvals_reviewer=\(policy.reviewer)"]
             if !request.effortLevel.isEmpty { command += ["-c", "model_reasoning_effort=\(request.effortLevel)"] }
         }
         if !request.model.isEmpty { command += ["--model", request.model] }
