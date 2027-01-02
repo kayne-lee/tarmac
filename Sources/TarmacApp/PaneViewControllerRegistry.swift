@@ -173,12 +173,12 @@ struct PaneView: View {
                         session.provider.rawValue,
                         session.model.isEmpty ? "default model" : session.model,
                         "effort: \(session.effortLevel)",
-                        session.isReadOnly ? "read-only" : nil,
+                        session.isReadOnly ? "read-only" : session.permissionMode.title.lowercased(),
                         session.usesApiCreditOverflow ? "Console credits" : nil
                     ] as [String?]).compactMap(\.self).joined(separator: " • ")) { focused { splitState.switchingSessionId = session.id } }
                     .buttonStyle(.plain)
                     .disabled(session.status == .settled)
-                    .help("Switch model or effort")
+                    .help("Switch model, effort or permissions")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                 }

@@ -23,6 +23,8 @@ struct ExecutionTarget: Equatable {
     /// Empty for the CLI's own default.
     var model = "claude-sonnet-5-5"
     var effort = "medium"
+    /// Nil keeps the permissions of the planning session.
+    var permissionMode: PermissionMode?
     var usesConsoleCredits = false
 }
 
@@ -42,6 +44,16 @@ final class TarmacWorkspaceStore {
     private(set) var pendingExecutions: [String: ExecutionTarget] = [:]
     /// Remembered apart from the Keychain, which may ask for permission on every read.
     private(set) var hasConsoleCredits = UserDefaults.standard.bool(forKey: "hasConsoleCredits")
+    var settings = TarmacSettings.load() {
+        didSet {
+            guard settings != oldValue else { return }
+            settings.save()
+            guard settings.codex != oldValue.codex else { return }
+            codexModels = []
+            Task { await supervisor?.applyCodexSettings() }
+        }
+    }
+    private var codexModels: [AgentModel] = []
     /// Unsent prompts by session id.
     var drafts: [String: String] = [:]
 
@@ -53,10 +65,10 @@ final class TarmacWorkspaceStore {
     init(databasePath: String = TarmacDatabase.defaultPath()) {
         do {
             let db = try TarmacDatabase(path: databasePath)
-            let sup = LocalSessionSupervisor(database: db)
+            let sup = LocalSessionSupervisor(database: db, settings: { TarmacSettings.load() })
             let workflow = SessionWorkflow(database: db, supervisor: sup)
             try workflow.recoverAfterRestart()
-            if let quota = CodexRolloutParser.latestQuota() { try db.recordQuotaSnapshot(quota) }
+            if let quota = CodexRolloutParser.latestQuota(settings: settings.codex) { try db.recordQuotaSnapshot(quota) }
             let initialSnapshot = try db.fetchAttentionInboxSnapshot()
             self.database = db
             self.supervisor = sup
@@ -135,6 +147,15 @@ final class TarmacWorkspaceStore {
         handedOffSessionIds.remove(sessionId)
     }
 
+    func models(for provider: AgentProvider) -> [AgentModel] {
+        provider == .claude ? AgentModel.claude : codexModels
+    }
+
+    func loadModels(for provider: AgentProvider) async {
+        guard provider == .codex, codexModels.isEmpty, settings.codex.isEnabled, let supervisor else { return }
+        do { codexModels = try await supervisor.models(for: .codex) } catch { report(error) }
+    }
+
     // MARK: - Quota stretching
 
     func setConsoleKey(_ key: String) throws {
@@ -143,14 +164,14 @@ final class TarmacWorkspaceStore {
         UserDefaults.standard.set(hasConsoleCredits, forKey: "hasConsoleCredits")
     }
 
-    func switchModel(_ sessionId: String, model: String, effort: String) {
+    func switchModel(_ sessionId: String, model: String, effort: String, permissionMode: PermissionMode) {
         guard !handedOffSessionIds.contains(sessionId) else { return report(HandoffError.openInTerminal) }
         // Between "send" and "running" the database still says idle.
         guard sendingSessionIds.insert(sessionId).inserted else { return report(HandoffError.turnInProgress) }
         Task {
             defer { sendingSessionIds.remove(sessionId) }
             do {
-                try await workflow?.switchModel(of: sessionId, model: model, effortLevel: effort)
+                try await workflow?.switchModel(of: sessionId, model: model, effortLevel: effort, permissionMode: permissionMode)
             } catch {
                 report(error)
             }
@@ -158,7 +179,11 @@ final class TarmacWorkspaceStore {
     }
 
     /// Asks the agent for a handoff. `finishHandoff` starts the fresh session once it is written.
-    func execute(_ sessionId: String, with target: ExecutionTarget = ExecutionTarget()) {
+    func execute(_ sessionId: String, with target: ExecutionTarget? = nil) {
+        let target = target ?? (settings.claude.isEnabled
+            ? ExecutionTarget() : ExecutionTarget(provider: .codex, model: settings.codex.defaultModel))
+        // Before the handoff turn is spent.
+        guard settings[target.provider].isEnabled else { return report(SessionWorkflowError.providerDisabled(target.provider)) }
         guard !handedOffSessionIds.contains(sessionId) else { return report(HandoffError.openInTerminal) }
         guard let session = snapshot.session(withId: sessionId), session.status != .running,
               session.status != .waitingApproval, !sendingSessionIds.contains(sessionId), pendingExecutions[sessionId] == nil
@@ -178,7 +203,7 @@ final class TarmacWorkspaceStore {
             do {
                 let prepared = try await workflow.prepareExecution(
                     of: sessionId, provider: target.provider, model: target.model,
-                    effortLevel: target.effort, usesConsoleCredits: target.usesConsoleCredits
+                    effortLevel: target.effort, permissionMode: target.permissionMode, usesConsoleCredits: target.usesConsoleCredits
                 )
                 await start(prepared)
             } catch {
@@ -195,7 +220,9 @@ final class TarmacWorkspaceStore {
         }
         guard let workflow else { return nil }
         do {
-            let prepared = try await workflow.prepareReview(of: sessionId)
+            guard let reviewer = snapshot.session(withId: sessionId)?.provider.opposite else { throw SessionWorkflowError.notFound }
+            guard settings[reviewer].isEnabled else { throw SessionWorkflowError.providerDisabled(reviewer) }
+            let prepared = try await workflow.prepareReview(of: sessionId, model: settings[reviewer].defaultModel)
             Task { await start(prepared) }
             return prepared.session.id
         } catch {

@@ -106,10 +106,10 @@ struct QuotaOverflowBanner: View {
             )
             Spacer()
             if let session, isAffected {
-                if let other = alert.alternative {
+                if let other = alert.alternative, store.settings[other].isEnabled {
                     Button("Continue in \(name(other))") {
                         store.execute(session.id, with: ExecutionTarget(
-                            provider: other, model: "", effort: session.effortLevel
+                            provider: other, model: store.settings[other].defaultModel, effort: session.effortLevel
                         ))
                     }
                 }
